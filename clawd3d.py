@@ -6,8 +6,8 @@ Web版(index.html)と同じ「状態→アニメ」の決め方をPythonで持�
 import json
 import os
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPainter, QPixmap, QColor, QTransform
+from PySide6.QtCore import Qt, QRectF, QPointF
+from PySide6.QtGui import QPainter, QPixmap, QColor, QTransform, QPen, QFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JSON = os.path.join(HERE, "sprites", "clawd3d", "clawd_sprites.json")
@@ -98,3 +98,57 @@ class Clawd3D:
 
     def total(self, key):
         return self.big["front"][key].total
+
+
+# ── 吹き出し(でぃーぷしぃくちゃん DS-CHAN WIDGET の bubble.py と同じ見た目・GAGE用に約2/3) ──
+# クリームの地+濃い茶の丸い枠+右下の影+しっぽは丸2つ(頭へ向かって小さくなる)。住人も更新係もこれを使う
+BUB_CREAM, BUB_INK, BUB_SUB, BUB_SHADOW = QColor("#fffaf0"), QColor("#2a1f1b"), QColor("#5a4038"), QColor("#14161b")
+BUB_BORDER, BUB_R, BUB_SH, BUB_TAIL = 2, 10, 3, 20
+BUB_PADX, BUB_PADY = 11, 7
+
+
+def bubble_font():
+    f = QFont("DotGothic16")
+    f.setPixelSize(12)
+    return f
+
+
+def draw_bubble(p, lines, cx, top, half, W, H, font=None, sub_lines=False):
+    """lines を吹き出しで描く。cx=頭の中心x / top=頭のてっぺんy / half=体の半幅(横に出すとき用)。
+    頭上に入れば上に、入らなければ横に出してしっぽの丸を頭へ向ける。sub_lines=2行目以降を薄い色に。"""
+    p.setFont(font or bubble_font())
+    fm = p.fontMetrics()
+    lh = fm.height() + 1
+    bw = max(fm.horizontalAdvance(l) for l in lines) + 2 * BUB_PADX
+    bh = len(lines) * lh + 2 * BUB_PADY
+    by = top - bh - BUB_TAIL - BUB_SH
+    if by >= 2:
+        # 頭上: しっぽの付け根を頭の少し左に置き、丸が右下(頭)へ下りていく
+        tx = cx - 8
+        bx = min(max(2, tx - 26), W - bw - BUB_SH - 2)
+        tx = min(max(tx, bx + BUB_R + 4), bx + bw - BUB_R - 12)
+        tail = [(QPointF(tx, by + bh + 7), 4.5), (QPointF(tx + 6, by + bh + 15), 2.8)]
+    else:
+        right = cx + half + 22 + bw <= W - BUB_SH - 2
+        bx = cx + half + 22 if right else max(2, cx - half - 22 - bw)
+        by = max(2, min(top + 6, H - bh - BUB_SH - 2))
+        ty = by + bh / 2 + 4
+        tail = ([(QPointF(bx - 8, ty), 4.0), (QPointF(bx - 17, ty + 4), 2.5)] if right else
+                [(QPointF(bx + bw + 8, ty), 4.0), (QPointF(bx + bw + 17, ty + 4), 2.5)])
+    body = QRectF(bx, by, bw, bh)
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setPen(Qt.NoPen)
+    p.setBrush(BUB_SHADOW)                                   # 影 → 本体
+    p.drawRoundedRect(body.translated(BUB_SH, BUB_SH), BUB_R, BUB_R)
+    p.setPen(QPen(BUB_INK, BUB_BORDER))
+    p.setBrush(BUB_CREAM)
+    p.drawRoundedRect(body, BUB_R, BUB_R)
+    for ctr, r in tail:                                      # しっぽの丸
+        p.drawEllipse(ctr, r, r)
+    p.setRenderHint(QPainter.Antialiasing, False)
+    p.setBrush(Qt.NoBrush)
+    for i, l in enumerate(lines):
+        p.setPen(BUB_SUB if (sub_lines and i) else BUB_INK)
+        p.drawText(int(bx + BUB_PADX), int(by + BUB_PADY + fm.ascent() + i * lh), l)
+    p.restore()

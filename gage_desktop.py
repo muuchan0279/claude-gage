@@ -37,7 +37,7 @@ except ImportError:
 
         def contains(self, *a):
             return False
-from clawd3d import Clawd3D, tool_anim  # 新Clawd 28×22(sprites/clawd3d/)
+from clawd3d import Clawd3D, tool_anim, draw_bubble, bubble_font  # 新Clawd 28×22(sprites/clawd3d/)
 
 API = "http://localhost:8902/api/status?shells="
 SHELL_STATES = ("sleep", "buried", "clam")
@@ -266,7 +266,7 @@ class Gage(QWidget):
         self.t = 0.0
         self.edit_mode = False
         self.font_label = QFont("JetBrainsMono Nerd Font", 8)
-        self.font_bubble = QFont("JetBrainsMono Nerd Font", 9)
+        self.font_bubble = bubble_font()
 
         self.keeper = Keeper(self, SCALE, self.spr)
         self.poller = Poller(self)
@@ -615,39 +615,14 @@ class Gage(QWidget):
         p.end()
 
     def _draw_bubble(self, p, c, y):
+        """でぃーぷしぃくちゃんと同じ吹き出し(本体は clawd3d.draw_bubble・更新係と共通)。"""
         text = " ".join(c["bubble"].split())
         lines = [text[i:i + 16] for i in range(0, min(len(text), 48), 16)]
         if len(text) > 48:
             lines[-1] = lines[-1][:15] + "…"
-        p.setFont(self.font_bubble)
-        fm = p.fontMetrics()
-        bw = max(fm.horizontalAdvance(l) for l in lines) + 14
-        bh = len(lines) * (fm.height() + 1) + 8
-        cx = self._cx(c)
-        bx = int(min(max(2, cx - bw / 2), self.width() - bw - 2))
-        by = int(y - bh - 12)
-        if by >= 2:
-            # 頭上に置ける
-            p.fillRect(bx, by, bw, bh, QColor("#ffffff"))
-            p.fillRect(int(cx - 3), by + bh, 6, 4, QColor("#ffffff"))
-        else:
-            # 頭上が詰まってる(貝殻段で床がせり上がった等)→横に出す
-            half = (cx - c["x"])
-            if cx + half + 10 + bw <= self.width() - 2:
-                bx = int(cx + half + 10)
-            else:
-                bx = int(max(2, cx - half - bw - 10))
-            by = int(max(2, min(y + SH * SCALE / 2 - bh / 2,
-                                self.height() - bh - 2)))
-            p.fillRect(bx, by, bw, bh, QColor("#ffffff"))
-            ty = int(y + SH * SCALE / 2 - 2)
-            if bx > c["x"]:
-                p.fillRect(bx - 4, ty, 4, 4, QColor("#ffffff"))
-            else:
-                p.fillRect(bx + bw, ty, 4, 4, QColor("#ffffff"))
-        p.setPen(QColor("#0d0d1a"))
-        for i, l in enumerate(lines):
-            p.drawText(bx + 7, by + fm.ascent() + 4 + i * (fm.height() + 1), l)
+        bx0, bx1, _ = self.c3.body
+        half = (bx1 - bx0) * CSC / 2 if c["sess"].get("species") != "whale" else SW * SCALE / 2
+        draw_bubble(p, lines, self._cx(c), y, half, self.width(), self.height(), self.font_bubble)
 
     # ── 操作 ──
     def mousePressEvent(self, e):

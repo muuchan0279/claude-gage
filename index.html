@@ -588,31 +588,47 @@ function draw(t) {
 }
 requestAnimationFrame(draw);
 
-// ── 会話吹き出し(白地・ドット風角) ──
+// ── 会話吹き出し(でぃーぷしぃくちゃん DS-CHAN WIDGET の bubble.py と同じ見た目・GAGE用に約2/3) ──
+// クリームの地+濃い茶の丸い枠+右下の影+しっぽは丸2つ(頭へ向かって小さくなる)。字はドットゴシック(PCに入っていれば)
+const BUB = { cream:'#fffaf0', ink:'#2a1f1b', sub:'#5a4038', shadow:'#14161b', border:2, r:10, sh:3, tail:20, padx:11, pady:7,
+              font:'12px "DotGothic16", "M PLUS 1 Code", monospace', lh:15 };
 function drawBubble(c, y) {
   const raw = c.bubble.replace(/\s+/g, ' ').trim();
   const CHARS = 16, MAXL = 3;
   const lines = [];
   for (let i = 0; i < raw.length && lines.length < MAXL; i += CHARS) lines.push(raw.slice(i, i+CHARS));
   if (raw.length > CHARS*MAXL) lines[MAXL-1] = lines[MAXL-1].slice(0, CHARS-1) + '…';
-  ctx.font = '11px monospace';
-  const bw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 16;
-  const bh = lines.length*14 + 10;
-  const cx = c.cx ?? c.x + CW*CSC/2;
-  let bx = cx - bw/2;
-  bx = Math.max(4, Math.min(W - bw - 4, bx));
-  const by = y - bh - 14;
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(bx, by, bw, bh);
-  // ドット風の角欠け
-  ctx.clearRect(bx, by, 2, 2); ctx.clearRect(bx+bw-2, by, 2, 2);
-  ctx.clearRect(bx, by+bh-2, 2, 2); ctx.clearRect(bx+bw-2, by+bh-2, 2, 2);
-  // しっぽ
-  ctx.fillRect(cx - 3, by + bh, 6, 4);
-  ctx.fillRect(cx - 1, by + bh + 4, 4, 4);
-  ctx.fillStyle = '#0d0d1a';
-  ctx.textAlign = 'left';
-  lines.forEach((l,i) => ctx.fillText(l, bx+8, by + 18 + i*14 - 4));
+  bubbleAt(lines, c.cx ?? c.x + CW*CSC/2, y, BODY.w*CSC/2, false);
+}
+// lines を吹き出しで描く。cx=頭の中心x / top=頭のてっぺんy / half=体の半幅(横に出すとき用) / sub=2行目以降を薄い字に。
+// 住人も更新係(jobs_ui.js)もこれを使う
+function bubbleAt(lines, cx, top, half, sub) {
+  ctx.font = BUB.font;
+  const bw = Math.ceil(Math.max(...lines.map(l => ctx.measureText(l).width))) + 2*BUB.padx;
+  const bh = lines.length*BUB.lh + 2*BUB.pady;
+  let bx, by = top - bh - BUB.tail - BUB.sh, tail;
+  if (by >= 2) {
+    // 頭上: しっぽの付け根を頭の少し左に置き、丸が右下(頭)へ下りていく
+    let tx = cx - 8;
+    bx = Math.min(Math.max(2, tx - 26), W - bw - BUB.sh - 2);
+    tx = Math.min(Math.max(tx, bx + BUB.r + 4), bx + bw - BUB.r - 12);
+    tail = [[tx, by + bh + 7, 4.5], [tx + 6, by + bh + 15, 2.8]];
+  } else {
+    // 頭上が詰まってる → 横に出して、丸を頭へ向けて横に並べる
+    const right = cx + half + 22 + bw <= W - BUB.sh - 2;
+    bx = right ? cx + half + 22 : Math.max(2, cx - half - 22 - bw);
+    by = Math.max(2, Math.min(top + 6, H - bh - BUB.sh - 2));
+    const ty = by + bh/2 + 4;
+    tail = right ? [[bx - 8, ty, 4], [bx - 17, ty + 4, 2.5]] : [[bx + bw + 8, ty, 4], [bx + bw + 17, ty + 4, 2.5]];
+  }
+  const rr = (x, yy) => { ctx.beginPath(); ctx.roundRect(x, yy, bw, bh, BUB.r); };
+  ctx.fillStyle = BUB.shadow; rr(bx + BUB.sh, by + BUB.sh); ctx.fill();          // 影 → 本体
+  ctx.fillStyle = BUB.cream; ctx.strokeStyle = BUB.ink; ctx.lineWidth = BUB.border;
+  rr(bx, by); ctx.fill(); ctx.stroke();
+  for (const [tx, ty, r] of tail) { ctx.beginPath(); ctx.arc(tx, ty, r, 0, Math.PI*2); ctx.fill(); ctx.stroke(); }
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  lines.forEach((l, i) => { ctx.fillStyle = (sub && i) ? BUB.sub : BUB.ink; ctx.fillText(l, bx + BUB.padx, by + BUB.pady + i*BUB.lh + 1); });
+  ctx.textBaseline = 'alphabetic';
 }
 
 // ── ゲージ高さの可変(縦持ち: 砂ラインをドラッグ・localStorage永続) ──
