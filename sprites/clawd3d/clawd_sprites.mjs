@@ -78,7 +78,7 @@ function lib() {
 
     // ── ポーズ → 面の一覧。足は横一列（z=0）──
     const LEGX = [-4.5, -2.5, 2.5, 4.5];
-    const P = (o) => Object.assign({ dx: 0, dy: 0, sw: 1, sh: 1, sd: 1, legs: [0, 0, 0, 0], len: [3, 3, 3, 3], aL: [0, 0], aR: [0, 0], face: F.normal, ex: [] }, o || {});
+    const P = (o) => Object.assign({ dx: 0, dy: 0, sw: 1, sh: 1, sd: 1, legs: [0, 0, 0, 0], len: [3, 3, 3, 3], aL: [0, 0], aR: [0, 0], face: F.normal, ex: [], bb: [] }, o || {});
     const build = (p) => {
       const X = p.dx, w = 12 * p.sw, h = 8 * p.sh, d = 8 * p.sd;
       const bottom = 4 + p.dy, top = bottom - h;
@@ -103,7 +103,9 @@ function lib() {
         if (bd <= 0.1) dec.push({ p: [X + cx, cy, cz - bd / 2], ch: cols });
         else f = f.concat(box(X + cx, cy, cz, bw, bh, bd, cols));
       });
-      return { faces: f, dec };
+      // 画面にそのまま貼る絵（吹き出しの丸など）: 体の一点に付いて動くが、角度で形が変わらない
+      const bb = p.bb.map(([ax, ay, az, ox, oy, pat, ch]) => ({ p: [X + ax, ay + p.dy, az], ox, oy, pat, ch }));
+      return { faces: f, dec, bb };
     };
 
     // ── 写し方（遠近感なし・1マスを 3×3 点で調べる）──
@@ -131,6 +133,8 @@ function lib() {
       return true;
     };
     const SS = [1 / 6, 0.5, 5 / 6];
+    // 吹き出しの丸: 小 1 マス → 中 2×2 → 大 4×4 の輪
+    const BB_PAT = { s: ['#'], m: ['##', '##'], l: ['.##.', '#..#', '#..#', '.##.'] };
     const raster = (model, V, M) => {
       const vis = project(model.faces, V);
       const rows = [];
@@ -181,6 +185,14 @@ function lib() {
           rows[j][i] = dc.ch;
         });
       }
+      (model.bb || []).forEach((b) => {
+        const q = V(b.p);
+        const i0 = Math.floor(q[0] - M.ox) + b.ox, j0 = Math.floor(q[1] - M.oy) + b.oy;
+        BB_PAT[b.pat].forEach((r, dj) => r.split('').forEach((c, di) => {
+          const i = i0 + di, j = j0 + dj;
+          if (c === '#' && i >= 0 && i < GW && j >= 0 && j < GH) rows[j][i] = b.ch;
+        }));
+      });
       return rows.map((r) => r.join(''));
     };
     const mapFor = (V) => {
@@ -200,7 +212,8 @@ function lib() {
 
     // ── 小物 ──
     const cube = (x, y, z, ch) => [x, y, z, 1, 1, 1, ch];
-    const DOTS = [[cube(7, -6, 0, 'H')], [cube(7, -6, 0, 'H'), cube(9, -7.5, 0, 'H')], [cube(7, -6, 0, 'H'), cube(9, -7.5, 0, 'H'), cube(11, -9, 0, 'H')]];
+    // 考え中の吹き出し: 頭の右上の角から、小 → 中 → 大の丸がだんだん上へ（[x, y, z, 横ずれ, 縦ずれ, 形, 色]）
+    const BUBBLE = (k) => [[6, -4, 4, 0, -2, 's', 'H'], [6, -4, 4, 1, -5, 'm', 'H'], [6, -4, 4, 3, -10, 'l', 'H']].slice(0, k);
     const SWEAT = (y) => [[6.6, y, 3, 1, 2, 1, 'c']];
     const SPA = [cube(-9, -6, 2, 'Y'), cube(9, -5, 2, 'Y'), cube(10, 1, 2, 'H'), cube(-10, 0, 2, 'H')];
     const SPB = [cube(-8, -8, 1, 'H'), cube(10, -7, 1, 'Y'), cube(9, 3, 3, 'Y'), cube(-10, 2, 2, 'Y')];
@@ -299,7 +312,7 @@ function lib() {
     const ANIMS = {
       idle: [[P(), 1400], [P({ face: F.blink }), 120], [P(), 800], [P({ face: F.lookL }), 600], [P(), 200], [P({ face: F.lookR }), 600], [P(), 700], [P({ face: F.blink }), 120]],
       walk: [[P(), 130], [P(W1), 150], [P(), 130], [P(W2), 150]],
-      think: [[P({ face: F.up }), 400], [P({ face: F.up, ex: DOTS[0] }), 350], [P({ face: F.up, ex: DOTS[1] }), 350], [P({ face: F.up, ex: DOTS[2] }), 700], [P({ face: F.blink, ex: DOTS[2] }), 120], [P({ face: F.up, ex: DOTS[2] }), 400]],
+      think: [[P({ face: F.up }), 400], [P({ face: F.up, bb: BUBBLE(1) }), 350], [P({ face: F.up, bb: BUBBLE(2) }), 350], [P({ face: F.up, bb: BUBBLE(3) }), 700], [P({ face: F.blink, bb: BUBBLE(3) }), 120], [P({ face: F.up, bb: BUBBLE(3) }), 400]],
       stuck: [[P({ face: F.worried, ex: SWEAT(-3) }), 160], [P({ dx: 1, face: F.worried, ex: SWEAT(-2) }), 110], [P({ face: F.worried, ex: SWEAT(-1) }), 110], [P({ dx: -1, face: F.worried, ex: SWEAT(0) }), 110], [P({ face: F.worried }), 500]],
       done: [[P(), 400], [P(SQUAT), 160], [P(JUMP), 140], [P(Object.assign({}, JUMP, { ex: SPA })), 260], [P(SQUAT), 140], [P({ face: F.happy, ex: SPB }), 800]],
       sleep: [[P(), 600], [P({ face: F.yawn }), 700], [P({ face: F.sleepy }), 700], [P({ dy: 2, len: [1, 1, 1, 1], face: F.sleepy }), 600], [P(Object.assign({}, LIE, { ex: ZZ(1) })), 700], [P(Object.assign({}, LIE, { ex: ZZ(2) })), 700], [P(Object.assign({}, LIE, { ex: ZZ(3) })), 700]],
@@ -337,7 +350,7 @@ function lib() {
       ['walk', '歩く', '強化', 'idle · 移動中', '足は横一列。前後に交互に振れて、腕も少しふる。後ろ足のあとに砂ぼこり。', 'side'],
       ['turnF', '振り向く', 'NEW', '歩き → 止まる', '止まったら、少しずつ回ってこっちを向く。最後にまばたき。', 'turn'],
       ['turnS', '歩き出す', 'NEW', '止まる → 歩き', '進む方向へ向き直って、そのまま歩き出す。', 'turn'],
-      ['think', '考え中', 'NEW', 'working · ツール出力待ち', '目線が上へ。頭の右上に点がひとつずつ増える。', 'front'],
+      ['think', '考え中', 'NEW', 'working · ツール出力待ち', '目線が上へ。頭の右上に「。o ◯」と、だんだん大きくなる丸が出る。', 'front'],
       ['stuck', '困った', '強化', 'busy · 5分以上無音', '汗が顔の横をつたって、体がぶるっ。口は波線。', 'front'],
       ['done', 'やりきった', 'NEW', 'working → idle', 'しゃがんで、両手をあげてジャンプ。着地したら ^^ とキラキラ。', 'front'],
       ['sleep', 'ねむい → おやすみ', '強化', 'idle → sleep', 'あくび → うとうと → しゃがむ → 足をたたんで寝る。Zz が上へ。このあと貝殻の列へ。', 'front'],
