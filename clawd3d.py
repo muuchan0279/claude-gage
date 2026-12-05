@@ -117,6 +117,33 @@ def plain_text(t):
     return " ".join(t.split())
 
 
+# 行の頭に来てはいけない字(禁則)。前の行のおしりへぶら下げる
+NO_HEAD = set("、。，．,.・：；:;！？!?）)」』】〕〉》ー～…ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ")
+
+
+def wrap_text(text, fm, width, max_lines):
+    """実際の字の幅(fm.horizontalAdvance)で width に収まるよう折り返す。行の頭に句読点などを置かない。
+    max_lines を超えたら最後の行を「…」で終える。"""
+    lines, cur = [], ""
+    for ch in text:
+        if cur and fm.horizontalAdvance(cur + ch) > width:
+            if ch in NO_HEAD:                     # 禁則: はみ出してもこの行のおしりにぶら下げる
+                cur += ch
+                continue
+            lines.append(cur)
+            cur = "" if ch == " " else ch
+        else:
+            cur += ch
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        last = lines[max_lines - 1]
+        while last and fm.horizontalAdvance(last + "…") > width:
+            last = last[:-1]
+        lines = lines[:max_lines - 1] + [last + "…"]
+    return lines
+
+
 def bubble_font():
     f = QFont("DotGothic16")
     f.setPixelSize(12)

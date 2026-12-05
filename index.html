@@ -640,12 +640,28 @@ function plainText(t) {
     .replace(/(\*\*|__|~~|`)/g, '')
     .replace(/\s+/g, ' ').trim();
 }
+// 行の頭に来てはいけない字(禁則)。前の行のおしりへぶら下げる
+const NO_HEAD = new Set('、。，．,.・：；:;！？!?）)」』】〕〉》ー～…ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ');
+// 実際の字の幅で width に収まるよう折り返す(ctx.font は呼ぶ前に設定)。超えたら最後の行を「…」で終える
+function wrapText(text, width, maxLines) {
+  const lines = []; let cur = '';
+  for (const ch of text) {
+    if (cur && ctx.measureText(cur + ch).width > width) {
+      if (NO_HEAD.has(ch)) { cur += ch; continue; }       // 禁則: この行のおしりにぶら下げる
+      lines.push(cur); cur = ch === ' ' ? '' : ch;
+    } else cur += ch;
+  }
+  if (cur) lines.push(cur);
+  if (lines.length > maxLines) {
+    let last = lines[maxLines - 1];
+    while (last && ctx.measureText(last + '…').width > width) last = last.slice(0, -1);
+    lines.splice(maxLines - 1, lines.length, last + '…');
+  }
+  return lines;
+}
 function drawBubble(c, y) {
-  const raw = plainText(c.bubble);
-  const CHARS = 16, MAXL = 3;
-  const lines = [];
-  for (let i = 0; i < raw.length && lines.length < MAXL; i += CHARS) lines.push(raw.slice(i, i+CHARS));
-  if (raw.length > CHARS*MAXL) lines[MAXL-1] = lines[MAXL-1].slice(0, CHARS-1) + '…';
+  ctx.font = BUB.font;
+  const lines = wrapText(plainText(c.bubble), ctx.measureText('あ'.repeat(16)).width, 3);   // 全角16字ぶんの幅で3行
   bubbleAt(lines, c.cx ?? c.x + CW*CSC/2, y, BODY.w*CSC/2, false);
 }
 // lines を吹き出しで描く。cx=頭の中心x / top=頭のてっぺんy / half=体の半幅(横に出すとき用) / sub=2行目以降を薄い字に。

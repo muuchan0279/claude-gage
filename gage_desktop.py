@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 
 from PySide6.QtCore import Qt, QTimer, QThread, Signal, QPoint
-from PySide6.QtGui import QPainter, QPixmap, QColor, QFont, QTransform, QCursor, QIcon
+from PySide6.QtGui import QPainter, QPixmap, QColor, QFont, QTransform, QCursor, QIcon, QActionGroup, QFontMetrics
 from PySide6.QtWidgets import QApplication, QWidget, QMenu, QMessageBox, QInputDialog, QLineEdit
 
 try:
@@ -37,7 +37,8 @@ except ImportError:
 
         def contains(self, *a):
             return False
-from clawd3d import Clawd3D, tool_anim, draw_bubble, bubble_font, plain_text  # 新Clawd 28×22(sprites/clawd3d/)
+from clawd3d import (Clawd3D, tool_anim, draw_bubble, bubble_font, plain_text,  # 新Clawd 28×22(sprites/clawd3d/)
+                     BUB_TAIL, BUB_SH, BUB_PADY, wrap_text)
 
 API = "http://localhost:8902/api/status?shells="
 SHELL_STATES = ("sleep", "buried", "clam")
@@ -129,6 +130,10 @@ SW, SH = 16, 14
 SCALE, SUBSCALE = 4, 2
 # 新Clawd(歩く住人とサブエージェント)。胴12マス(旧8)なので倍率は約2/3で見た目を揃える
 CW, CH = 28, 22
+# 吹き出しの大きさ(右クリックで選ぶ・state.json の bubble_size)。[キー, 名前, 1行の字数, 最大行数, 出ている秒数]
+# 行数は頭の上に入る分まで自動で減らす。「特大」は入るだけ
+BUBBLE_SIZES = [("small", "小(3行)", 16, 3, 10), ("medium", "中(5行)", 20, 5, 15),
+                ("large", "大(8行)", 24, 8, 20), ("full", "特大(入るだけ)", 28, 99, 25)]
 CSC, SUBCSC = 3, 2
 
 TOOL_ICON = {"Bash": "⚙", "Read": "📖", "Edit": "✏️", "Write": "📝", "WebFetch": "🌐",
@@ -252,6 +257,9 @@ class Gage(QWidget):
                        for k, v in self.spr.items()}
         self.c3 = Clawd3D(CSC, SUBCSC)
         self.tool_talk = bool(self.state.get("tool_talk", False))
+        self.bubble_size = self.state.get("bubble_size", "small")
+        if self.bubble_size not in {b[0] for b in BUBBLE_SIZES}:
+            self.bubble_size = "small"
 
         scr = QApplication.primaryScreen().availableGeometry()
         w = self.state.get("size", [scr.width() - 120, 150])
@@ -299,8 +307,9 @@ class Gage(QWidget):
                 self.critters[s["id"]] = c
             else:
                 if s.get("last_text") and c["sess"].get("last_text") != s["last_text"]:
-                    c["bubble"] = s["last_text"]
-                    c["bubble_until"] = self.t + 10
+                    # 大きい吹き出し用に全文(サーバの last_text は160字で切ってある)。出ている秒数も大きさしだい
+                    c["bubble"] = s.get("last_text_full") or s["last_text"]
+                    c["bubble_until"] = self.t + self._bubble_spec()[4]
                 prev = c["sess"]["state"]
                 c["dozing"] = False
                 if s.get("species") != "whale":
@@ -668,10 +677,14 @@ class Gage(QWidget):
 
     def _draw_bubble(self, p, c, y):
         """でぃーぷしぃくちゃんと同じ吹き出し(本体は clawd3d.draw_bubble・更新係と共通)。"""
-        text = plain_text(c["bubble"])
-        lines = [text[i:i + 16] for i in range(0, min(len(text), 48), 16)]
-        if len(text) > 48:
-            lines[-1] = lines[-1][:15] + "…"
+        _, _, chars, max_lines, _ = self._bubble_spec()
+        # 頭の上に入る行数まで減らす(入りきらなければ最低3行で横に出す)
+        fm = QFontMetrics(self.font_bubble)
+        lh = fm.height() + 1
+        fit = int((y - BUB_TAIL - BUB_SH - 4 - 2 * BUB_PADY) // lh)
+        n = max(3, min(max_lines, fit))
+        # 字数ではなく実際の幅で折り返す(全角 chars 字ぶんの幅・禁則つき)
+        lines = wrap_text(plain_text(c["bubble"]), fm, fm.horizontalAdvance("あ" * chars), n)
         bx0, bx1, _ = self.c3.body
         half = (bx1 - bx0) * CSC / 2 if c["sess"].get("species") != "whale" else SW * SCALE / 2
         draw_bubble(p, lines, self._cx(c), y, half, self.width(), self.height(), self.font_bubble)
@@ -754,6 +767,13 @@ class Gage(QWidget):
         tool_act = m.addAction("ツール名の実況を出す", self._toggle_tool_talk)
         tool_act.setCheckable(True)
         tool_act.setChecked(self.tool_talk)
+        size_menu = m.addMenu("吹き出しの大きさ")
+        group = QActionGroup(size_menu)
+        for key, label, *_ in BUBBLE_SIZES:
+            act = size_menu.addAction(label, lambda k=key: self._set_bubble_size(k))
+            act.setCheckable(True)
+            act.setChecked(key == self.bubble_size)
+            group.addAction(act)
         shell_act = m.addAction("貝殻(冬眠中)も出す", self._toggle_shells)
         shell_act.setCheckable(True)
         shell_act.setChecked(self.show_shells)
@@ -926,6 +946,15 @@ class Gage(QWidget):
     def _toggle_edit(self):
         self.edit_mode = not self.edit_mode
         self.setCursor(Qt.SizeAllCursor if self.edit_mode else Qt.ArrowCursor)
+
+    def _bubble_spec(self):
+        return next(b for b in BUBBLE_SIZES if b[0] == self.bubble_size)
+
+    def _set_bubble_size(self, key):
+        self.bubble_size = key
+        self.state["bubble_size"] = key
+        save_state(self.state)
+        self.update()
 
     def _toggle_tool_talk(self):
         self.tool_talk = not self.tool_talk
