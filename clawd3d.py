@@ -107,6 +107,16 @@ BUB_BORDER, BUB_R, BUB_SH, BUB_TAIL = 2, 10, 3, 20
 BUB_PADX, BUB_PADY = 11, 7
 
 
+def plain_text(t):
+    """吹き出し用に Markdown の記号を外す(**太字** `コード` [リンク](url) 見出しの# 箇条書きの- など)。"""
+    import re
+    t = re.sub(r"```.*?```", " ", str(t or ""), flags=re.S)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"^\s{0,3}(#{1,6}|[-*+]|\d+\.|>)\s+", "", t, flags=re.M)
+    t = re.sub(r"(\*\*|__|~~|`)", "", t)
+    return " ".join(t.split())
+
+
 def bubble_font():
     f = QFont("DotGothic16")
     f.setPixelSize(12)

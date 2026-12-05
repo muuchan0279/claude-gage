@@ -22,7 +22,7 @@ except ImportError:
     jobs_routes = None
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.34.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
+VERSION = "1.35.1"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
 
 ROOT = os.path.expanduser("~/.claude/projects")
 SESS_REG = os.path.expanduser("~/.claude/sessions")

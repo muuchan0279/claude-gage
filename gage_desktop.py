@@ -37,7 +37,7 @@ except ImportError:
 
         def contains(self, *a):
             return False
-from clawd3d import Clawd3D, tool_anim, draw_bubble, bubble_font  # 新Clawd 28×22(sprites/clawd3d/)
+from clawd3d import Clawd3D, tool_anim, draw_bubble, bubble_font, plain_text  # 新Clawd 28×22(sprites/clawd3d/)
 
 API = "http://localhost:8902/api/status?shells="
 SHELL_STATES = ("sleep", "buried", "clam")
@@ -383,6 +383,47 @@ class Gage(QWidget):
             return c["x"] + SW * SCALE / 2
         return c["x"] + CW * CSC / 2
 
+    # ── パーソナルスペース ──
+    def _gap(self):
+        """体どうしの間(x は 28マスの箱の左端なので、体の幅+12px 離す)。会話ペアは別。"""
+        bx0, bx1, _ = self.c3.body
+        return (bx1 - bx0) * CSC + 12
+
+    def _personal_wall(self):
+        """右の壁: 更新係がいればその体の 24px 手前、いなければ帯の右端。"""
+        kw = self.keeper.width()
+        if kw > 0:
+            return (self.width() - kw + 24) - 24 - self.c3.body[1] * CSC   # width-kw+24 = 更新係の左端
+        return self.width() - CW * CSC - 20
+
+    def _free_spot(self, others, center, spread, x_max):
+        """center±spread の中から、ほかの子(いる所と向かっている所)から離れた場所を選ぶ。だめなら center。"""
+        import random
+        gap = self._gap()
+        for _ in range(8):
+            x = min(max(center + (random.random() - 0.5) * 2 * spread, 20), x_max)
+            if all(abs(o["x"] - x) >= gap and abs(o["tx"] - x) >= gap for o in others):
+                return x
+        return min(max(center, 20), x_max)
+
+    def _yield_space(self, c, others, x_max):
+        """止まっている子どうしが重なっていたら、ID が大きい方だけが一度だけ横へよける(押し合いにしない)。"""
+        gap = self._gap()
+        o = next((o for o in others if abs(o["x"] - c["x"]) < gap and abs(o["x"] - o["tx"]) < 2
+                  and c["sess"]["id"] > o["sess"]["id"]), None)
+        if o is None:
+            return False
+        side = (1 if c["x"] < self.width() / 2 else -1) if c["x"] == o["x"] else (1 if c["x"] > o["x"] else -1)
+        x = o["x"] + side * (gap + 4)
+        if x < 20 or x > x_max:
+            x = o["x"] - side * (gap + 4)          # 壁ならもう片方へ
+        if x < 20 or x > x_max:
+            return False
+        if any(p is not o and abs(p["x"] - x) < gap for p in others):
+            return False                           # 行った先も混んでたらあきらめる
+        c["tx"] = x
+        return True
+
     # ── アニメ ──
     def step(self):
         import random
@@ -411,9 +452,17 @@ class Gage(QWidget):
             blocking = bool(not whale and o and o["block"] and ms < o["end"])
             c["near"] = False
             asking = bool(s.get("alive") and s.get("proc_status") == "waiting")   # 許可/入力ダイアログ待ち
-            if (s["state"] == "working" or blocking or asking or s["state"] in SHELL_STATES
+            # パーソナルスペース: 更新係のイーゼルの手前 24px が右の壁。入り込んでいたら仕事中でも外へ出る
+            x_max = self._personal_wall()
+            others = [o for o in walkers if o is not c and o.get("mate") != s["id"]
+                      and c.get("mate") != o["sess"]["id"]]
+            if not blocking and not c.get("dozing") and c["x"] > x_max + 1:
+                c["tx"] = x_max - 6       # 止まりしろ(2px手前で止まる)ぶん奥まで入れる
+            elif (s["state"] == "working" or blocking or asking or s["state"] in SHELL_STATES
                     or c.get("dozing")):
                 c["tx"] = c["x"]  # 執筆中は机から動かない(が、子の更新は下で続ける)
+                if not blocking and not c.get("dozing"):
+                    self._yield_space(c, others, x_max)
             elif mate:
                 # 会話中: 相手のそばへ寄って向かい合う(縄張りより優先)
                 D = (SW * SCALE + 6) if whale else (body_w * CSC + 10)
@@ -427,10 +476,11 @@ class Gage(QWidget):
                 if abs(c["x"] - c["slot"]) > c["slot_half"]:
                     # 縄張りの外に居る=中へ帰る(一度だけ設定→着くまで歩く。毎フレーム再設定しない)
                     if abs(c["tx"] - c["slot"]) > c["slot_half"]:
-                        c["tx"] = c["slot"] + (random.random() - 0.5) * 40
+                        c["tx"] = self._free_spot(others, c["slot"], 20, x_max)
                 elif abs(c["x"] - c["tx"]) < 2:
-                    if random.random() < 0.004:
-                        c["tx"] = c["slot"] + (random.random() - 0.5) * 1.6 * c["slot_half"]
+                    if not self._yield_space(c, others, x_max) and random.random() < 0.004:
+                        c["tx"] = self._free_spot(others, c["slot"], 0.8 * c["slot_half"], x_max)
+            c["tx"] = min(max(c["tx"], 20), max(20, x_max))
             moving = abs(c["x"] - c["tx"]) >= 2
             if not whale and not blocking:
                 # 止まる→歩き出す で turnS、歩き→止まる で turnF を1回だけ挟む
@@ -547,6 +597,8 @@ class Gage(QWidget):
                         key = "full"
                     else:
                         key = "idle"
+                    if key == "think" and c["bubble_until"] > self.t and c["bubble"]:
+                        key = "idle"                         # しゃべってる間は泡を出さない(吹き出しは1つだけ)
                     if c.get("cur") != view + key:
                         c["cur"] = view + key
                         c["cur_t0"] = ms - (c.get("seed", 0) if key == "idle" else 0)
@@ -616,7 +668,7 @@ class Gage(QWidget):
 
     def _draw_bubble(self, p, c, y):
         """でぃーぷしぃくちゃんと同じ吹き出し(本体は clawd3d.draw_bubble・更新係と共通)。"""
-        text = " ".join(c["bubble"].split())
+        text = plain_text(c["bubble"])
         lines = [text[i:i + 16] for i in range(0, min(len(text), 48), 16)]
         if len(text) > 48:
             lines[-1] = lines[-1][:15] + "…"

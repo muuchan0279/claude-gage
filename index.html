@@ -204,6 +204,37 @@ function drawC(img, x, footY, sc, mirror) {
 }
 // 冬眠に入る瞬間は sleep/pillow を流しきるまで歩行組として描く
 const isShell = (c, t) => SHELL_STATES[c.sess.state] && !(c.dozeUntil > t);
+// ── パーソナルスペース ──
+// 住人の x は 28マスの箱の左端。体どうしの間はこれだけ空ける(会話ペアは別)
+const personalGap = () => BODY.w*CSC + 12;
+// 右の壁: 更新係(イーゼル)がいればその体の 24px 手前、いなければ水槽の右端
+function personalWall() {
+  const kw = typeof keeperWidth === 'function' ? keeperWidth() : 0;
+  if (kw > 0) return (W - kw + 24) - 24 - BODY.x1*CSC;   // W-kw+24 = 更新係の左端
+  return W - CW*CSC - 20;
+}
+// center±spread の中から、ほかの子(いる所と向かっている所)から離れた場所を選ぶ。だめなら center
+function freeSpot(c, others, center, spread, xMax) {
+  const gap = personalGap();
+  for (let k = 0; k < 8; k++) {
+    const x = Math.min(Math.max(center + (Math.random()-0.5)*2*spread, 20), xMax);
+    if (others.every(o => Math.abs(o.x - x) >= gap && Math.abs(o.tx - x) >= gap)) return x;
+  }
+  return Math.min(Math.max(center, 20), xMax);
+}
+// 止まっている子どうしが重なっていたら、ID が大きい方だけが一度だけ横へよける(押し合いにしない)
+function yieldSpace(c, others, xMax) {
+  const gap = personalGap();
+  const o = others.find(o => Math.abs(o.x - c.x) < gap && Math.abs(o.x - o.tx) < 2 && c.sess.id > o.sess.id);
+  if (!o) return false;
+  const side = c.x === o.x ? (c.x < W/2 ? 1 : -1) : Math.sign(c.x - o.x);
+  let x = o.x + side*(gap + 4);
+  if (x < 20 || x > xMax) x = o.x - side*(gap + 4);              // 壁ならもう片方へ
+  if (x < 20 || x > xMax) return false;
+  if (others.some(p => p !== o && Math.abs(p.x - x) < gap)) return false;   // 行った先も混んでたらあきらめる
+  c.tx = x;
+  return true;
+}
 const isNight = () => { const h = new Date().getHours(); return h >= 23 || h < 6; };
 
 // ── 飼育ケース ──
@@ -470,8 +501,14 @@ function draw(t) {
     const mate = c.mateId ? critters.get(c.mateId) : null;
     let near = false;
     const asking = s.alive && s.proc_status === 'waiting';      // 許可/入力ダイアログ待ち
-    if (working || blocking || asking || SHELL_STATES[s.state]) {
+    // パーソナルスペース: 更新係のイーゼルの手前 24px が右の壁。入り込んでいたら仕事中でも外へ出る
+    const xMax = personalWall();
+    const others = walkers.filter(o => o !== c && o.mateId !== c.sess.id && c.mateId !== o.sess.id);
+    if (!blocking && c.x > xMax + 1) {
+      c.tx = xMax - 6;       // 止まりしろ(2px手前で止まる)ぶん奥まで入れる
+    } else if (working || blocking || asking || SHELL_STATES[s.state]) {
       c.tx = c.x; // 執筆中は机から動かない
+      if (!blocking && Math.abs(c.x - c.tx) < 2) yieldSpace(c, others, xMax);
     } else if (mate) {
       // 会話中: 相手のそばへ寄って向かい合う(縄張りより優先)
       const D = BODY.w*CSC + 10;
@@ -480,12 +517,13 @@ function draw(t) {
     } else {
       // 縄張り制: 自分のスロット内でだけうろつく(押し合い方式はプルプル震えるのでやめた)
       if (c.slot !== undefined && Math.abs(c.x - c.slot) > c.slotHalf) {
-        if (Math.abs(c.tx - c.slot) > c.slotHalf) c.tx = c.slot + (Math.random()-0.5)*40;
+        if (Math.abs(c.tx - c.slot) > c.slotHalf) c.tx = freeSpot(c, others, c.slot, 20, xMax);
       } else if (Math.abs(c.x - c.tx) < 2) {
-        if (Math.random() < 0.004 && c.slot !== undefined)
-          c.tx = c.slot + (Math.random()-0.5)*1.6*c.slotHalf;
+        if (!yieldSpace(c, others, xMax) && Math.random() < 0.004 && c.slot !== undefined)
+          c.tx = freeSpot(c, others, c.slot, 0.8*c.slotHalf, xMax);
       }
     }
+    c.tx = Math.min(Math.max(c.tx, 20), Math.max(20, xMax));
     const moving = Math.abs(c.x - c.tx) >= 2;
     // 止まる→歩き出す で turnS、歩き→止まる で turnF を1回だけ挟む
     if (!blocking) {
@@ -515,6 +553,7 @@ function draw(t) {
       else if (working) key = toolAnim(s);
       else if ((s.ctx_tokens || 0) > 150000) key = 'full';
       else key = 'idle';
+      if (key === 'think' && c.bubbleUntil > t && c.bubble) key = 'idle';   // しゃべってる間は泡を出さない(吹き出しは1つだけ)
       if (c.cur !== view + key) { c.cur = view + key; c.curT0 = t - (key === 'idle' ? c.seed : 0); }
       el = t - c.curT0;
     }
@@ -592,8 +631,17 @@ requestAnimationFrame(draw);
 // クリームの地+濃い茶の丸い枠+右下の影+しっぽは丸2つ(頭へ向かって小さくなる)。字はドットゴシック(PCに入っていれば)
 const BUB = { cream:'#fffaf0', ink:'#2a1f1b', sub:'#5a4038', shadow:'#14161b', border:2, r:10, sh:3, tail:20, padx:11, pady:7,
               font:'12px "DotGothic16", "M PLUS 1 Code", monospace', lh:15 };
+// 吹き出し用に Markdown の記号を外す(**太字** `コード` [リンク](url) 見出しの# 箇条書きの- など)
+function plainText(t) {
+  return String(t || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}(#{1,6}|[-*+]|\d+\.|>)\s+/gm, '')
+    .replace(/(\*\*|__|~~|`)/g, '')
+    .replace(/\s+/g, ' ').trim();
+}
 function drawBubble(c, y) {
-  const raw = c.bubble.replace(/\s+/g, ' ').trim();
+  const raw = plainText(c.bubble);
   const CHARS = 16, MAXL = 3;
   const lines = [];
   for (let i = 0; i < raw.length && lines.length < MAXL; i += CHARS) lines.push(raw.slice(i, i+CHARS));
