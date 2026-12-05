@@ -33,6 +33,29 @@
 - 🗜 compactする(tmux send-keys / `kitten @ send-text` で注入)
 - 💀 終了する
 
+## ⚠️ 安全について(必ず読んで)
+
+GAGE には**パスワードがない**。そのかわり、Claude セッションへの指示の流し込み・終了・復活ができる。
+つまり GAGE に届く人は、あなたの Claude に何でもやらせられる。なので次の3重で守っている:
+
+1. **待ち受けは既定で `127.0.0.1` だけ**。この PC の中からしか開けない
+2. **Host 見張り**: `localhost` / `127.0.0.1` / この PC の Tailscale の IP・名前 以外の Host は 403
+   (悪いサイトが自分のドメインを 127.0.0.1 に向けて読み書きする「DNS リバインディング」を断つ)
+3. **Origin 見張り**: ブラウザがよそのサイトから送った POST は 403
+   (開いている別タブのサイトが裏で指示を流し込む「CSRF」を断つ)
+
+スマホから使うなら **Tailscale 越しだけ**にする:
+
+```ini
+# ~/.config/systemd/user/claude-gage.service.d/bind.conf
+[Service]
+Environment=GAGE_BIND=tailscale   # 127.0.0.1 + この PC の Tailscale の IP で待ち受け
+```
+
+**やってはいけないこと**: `GAGE_BIND=0.0.0.0` にして家の LAN・カフェの Wi-Fi・インターネットに出す、
+ルーターでポート開放する、`tailscale funnel` で公開する。Tailscale のネットワークに他人を招いているなら、
+その人たちも GAGE を操作できることを忘れずに。
+
 ## 動作条件
 
 - Python 3 標準ライブラリのみ(サーバ・デスクトップ共にpip不要。帯はPySide6が必要)

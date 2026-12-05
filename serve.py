@@ -22,7 +22,7 @@ except ImportError:
     jobs_routes = None
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.32.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
+VERSION = "1.33.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
 
 ROOT = os.path.expanduser("~/.claude/projects")
 SESS_REG = os.path.expanduser("~/.claude/sessions")
@@ -719,8 +719,73 @@ def scan(max_shells=MAX_SHELLS):
     return sessions
 
 
+# ── 門番: どこから来たリクエストを受けるか ────────────────────────
+# GAGE はセッションへの指示流し込み・終了・復活ができる=鍵の無い操作盤。
+#  1) Host 見張り: localhost と「この機械の Tailscale の IP/名前」以外の Host は 403
+#     (DNS リバインディング=悪いサイトが自分のドメインを 127.0.0.1 に向けて読み書きする手口を断つ)
+#  2) Origin 見張り: ブラウザがよそのサイトから送った POST は 403(CSRF を断つ)。
+#     Origin の無い要求(デスクトップ版・curl)はそのまま通す
+#  3) 待ち受け: 既定は 127.0.0.1 だけ。GAGE_BIND=tailscale で Tailscale の IP でも待ち受ける
+#     (スマホから Tailscale 越しに使うとき)。カンマ区切りで IP を直接書いてもよい
+BIND = os.environ.get("GAGE_BIND", "127.0.0.1")
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_ts_cache = [0.0, set(), []]   # [取得時刻, 許す名前(IP+DNS名), IPv4/IPv6 一覧]
+
+
+def tailscale_self():
+    """この機械の Tailscale の IP と MagicDNS 名(60秒キャッシュ)。tailscale が無ければ空。"""
+    now = time.time()
+    if now - _ts_cache[0] < 60:
+        return _ts_cache[1], _ts_cache[2]
+    names, ips = set(), []
+    try:
+        r = subprocess.run(["tailscale", "status", "--json", "--peers=false"],
+                           capture_output=True, text=True, timeout=5)
+        me = json.loads(r.stdout).get("Self", {})
+        ips = [ip for ip in me.get("TailscaleIPs", []) if ip]
+        names.update(ip.lower() for ip in ips)
+        dns = (me.get("DNSName") or "").rstrip(".").lower()
+        if dns:
+            names.add(dns)
+            names.add(dns.split(".")[0])       # 短い名前(MagicDNS)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    _ts_cache[:] = [now, names, ips]
+    return names, ips
+
+
+def _hostname(value):
+    """'host:port' / '[v6]:port' / URL から host だけを取り出す(小文字)。"""
+    v = (value or "").strip().lower()
+    if "://" in v:
+        v = v.split("://", 1)[1].split("/", 1)[0]
+    if v.startswith("["):
+        return v[1:].split("]", 1)[0]
+    if v.count(":") == 1:
+        v = v.split(":", 1)[0]
+    return v
+
+
+def host_allowed(value):
+    h = _hostname(value)
+    return bool(h) and (h in _LOCAL_HOSTS or h in tailscale_self()[0])
+
+
 class Handler(BaseHTTPRequestHandler):
+    def _gate(self, post):
+        """門番を通れなければ 403 を返して True(=ここで終わり)。"""
+        if not host_allowed(self.headers.get("Host", "")):
+            self._send(403, "text/plain; charset=utf-8", "forbidden host".encode())
+            return True
+        origin = self.headers.get("Origin")
+        if post and origin is not None and not host_allowed(origin):   # "null"(サンドボックス/ファイル)も弾く
+            self._send(403, "text/plain; charset=utf-8", "forbidden origin".encode())
+            return True
+        return False
+
     def do_GET(self):
+        if self._gate(False):
+            return
         if jobs_routes is not None and jobs_routes.handle_get(self):
             return
         if self.path.startswith("/api/status"):
@@ -758,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "text/plain", b"not found")
 
     def do_POST(self):
+        if self._gate(True):
+            return
         if jobs_routes is not None and jobs_routes.handle_post(self):
             return
         if self.path == "/api/whale_retire":
@@ -998,6 +1065,45 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+
+
+def bind_addrs():
+    """GAGE_BIND から待ち受けるアドレスを決める(127.0.0.1 は常に入れる)。"""
+    out = ["127.0.0.1"]
+    for part in (p.strip() for p in BIND.split(",")):
+        if part == "tailscale":
+            out += [ip for ip in tailscale_self()[1] if "." in ip]   # IPv4 だけ
+        elif part and part not in out:
+            out.append(part)
+    return list(dict.fromkeys(out))
+
+
+def serve_on(addrs):
+    """アドレスごとにサーバを立てる。Tailscale がまだ上がっていなければ上がるまで待って足す。"""
+    want_ts = "tailscale" in BIND.split(",")
+    started = set()
+
+    def start(addr):
+        try:
+            srv = ThreadingHTTPServer((addr, PORT), Handler)
+        except OSError as e:
+            print(f"[gage] {addr}:{PORT} で待ち受けられない: {e}", flush=True)
+            return
+        started.add(addr)
+        print(f"[gage] listening on {addr}:{PORT}", flush=True)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    for a in addrs:
+        start(a)
+    while True:   # 起動時に Tailscale が落ちていた/IP が変わった時の追従
+        time.sleep(30)
+        if want_ts:
+            _ts_cache[0] = 0.0
+            for a in bind_addrs():
+                if a not in started:
+                    start(a)
+
+
 if __name__ == "__main__":
     threading.Thread(target=auto_compact_patrol, daemon=True).start()
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    serve_on(bind_addrs())
