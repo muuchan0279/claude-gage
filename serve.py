@@ -15,7 +15,13 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.20.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
+try:
+    import jobs_routes  # 更新係/AUTO JOBS の受け口(ローカル専用・公開リポジトリには入れない)
+except ImportError:
+    jobs_routes = None
+from urllib.parse import urlparse, parse_qs
+
+VERSION = "1.31.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
 
 ROOT = os.path.expanduser("~/.claude/projects")
 SESS_REG = os.path.expanduser("~/.claude/sessions")
@@ -433,6 +439,119 @@ def proc_map():
     return out
 
 
+# ── DEEPSEEK HARNESS(dsh)のセッション=クジラ ──────────────────
+# ★dshの sessions/**/session.jsonl.zstd はターン毎にmtimeが動かない(lastPromptAtが
+#   dir mtimeより98分新しいのを実測)ので、mtime方式は使えない。
+#   代わりに storages/session_projcache.json の各セッションseq(行カウンタ)の変化を
+#   このデーモン内で追跡して「いま動いてる」を検出する。lastPromptAtと合わせて年齢を出す。
+DSH_PROJCACHE = os.path.expanduser("~/.dsh/storages/session_projcache.json")
+_dsh_seen = {}  # sid -> [seq, 最後にseqが変わった時刻(0=未観測)]
+
+
+WHALE_RETIRED_FILE = os.path.join(HERE, "whale_retired.json")
+
+
+def load_retired():
+    """引退させたクジラ {sessionId: 引退時刻}。dshにはプロセスが無いので
+    「終了」=この台帳に載せて冬眠コースへ。dsh側で再び動いたら自動で外す(復帰)"""
+    try:
+        with open(WHALE_RETIRED_FILE) as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_retired(d):
+    with open(WHALE_RETIRED_FILE, "w") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+
+
+def dsh_pid():
+    """dsh web(node …/.bin/dsh web)のpid。居なければNone"""
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = f.read().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if len(argv) >= 3 and argv[1].endswith("/.bin/dsh") and argv[2] == "web":
+            return int(pid)
+    return None
+
+
+def scan_dsh(now, names):
+    """dshセッションをGAGE互換のdictで返す(species=whale)。
+    殻(dsh web)が死んでたら全員即冬眠=Clawdのプロセス死と同じ扱い。
+    冬眠3態はClawdと同じ閾値(sleep→buried→clam)。clamのスプライトはクジラだと「島」"""
+    if not os.path.isfile(DSH_PROJCACHE):
+        return []
+    alive = dsh_pid() is not None
+    try:
+        with open(DSH_PROJCACHE) as f:
+            table = json.load(f).get("tables", {}).get("sessions", {})
+        with open(os.path.join(os.path.dirname(DSH_PROJCACHE), "workspace.json")) as f:
+            archived = set(json.load(f).get("global", {}).get("archivedSessionIds") or [])
+    except (OSError, ValueError):
+        return []
+    retired = load_retired()
+    retired_dirty = False
+    out = []
+    for sid, ent in table.items():
+        if sid in archived:
+            continue  # Web UIでアーカイブした子は水槽からも消す(片付け口)
+        rows = ent.get("rows", {})
+        seq = max((r.get("seq", 0) for r in rows.values() if isinstance(r, dict)), default=0)
+        prev = _dsh_seen.get(sid)
+        if prev is None:
+            _dsh_seen[sid] = [seq, 0.0]  # 初観測はノーカウント(再起動で全員workingになるのを防ぐ)
+        elif prev[0] != seq:
+            _dsh_seen[sid] = [seq, now]
+        meta = (rows.get("sessionListMetadata") or {}).get("val") or {}
+        last_act = max((meta.get("lastPromptAt") or 0) / 1000.0, _dsh_seen[sid][1])
+        if not last_act:
+            continue
+        age = now - last_act
+        if age > SHELL_S:
+            continue  # 二枚貝(島)期限もClawdと同じ7日
+        r_ts = retired.get(sid, 0)
+        if r_ts and last_act > r_ts:
+            # 引退後にdsh側で動いた=復帰。台帳から自動で外して泳がせる
+            del retired[sid]
+            retired_dirty = True
+            r_ts = 0
+        if alive and not r_ts and age <= IDLE_S:
+            state = "working" if age <= WORKING_S else "idle"
+        else:
+            state = shell_state(age)  # 殻停止/引退/30分無活動→冬眠(sleep→buried→島)
+        title = (rows.get("title") or {}).get("val") or sid.replace("session-", "")[:8]
+        ctx = ((rows.get("contextPressure") or {}).get("val") or {}).get("pressureTokens", 0)
+        out.append({
+            "alive": alive and state in ("working", "idle"),
+            "pid": None, "proc_name": "dsh", "proc_status": "",
+            "can_say": False,  # 注入口なし(v1)。エサ/compact/終了は対象外
+            "species": "whale",
+            "ctx_tokens": ctx or 0,
+            "id": sid,
+            "proj": (ent.get("identity") or {}).get("cwd", "dsh"),
+            "age": round(age),
+            "state": state,
+            "title": names.get(sid) or title,
+            "ios": False,
+            "nick": names.get(sid, ""),
+            "auto_title": title,
+            "compact_age": None, "compact_saved_k": 0,
+            "talk_to": "",
+            "last_text": "", "last_text_full": "", "last_tool": "",
+            "subagents": [],
+        })
+    if retired_dirty:
+        save_retired(retired)
+    return out
+
+
 def scan(max_shells=MAX_SHELLS):
     now = time.time()
     names = load_names()
@@ -523,11 +642,11 @@ def scan(max_shells=MAX_SHELLS):
                             if info.get("talk_ts") and now - info["talk_ts"] < 600
                             else ""),
                 "last_text": info.get("last_text", ""),
-            "last_text_full": info.get("last_text_full", ""),
                 "last_text_full": info.get("last_text_full", ""),
                 "last_tool": info.get("last_tool", ""),
                 "subagents": sorted(subs, key=lambda s: s["age"]),
             })
+    sessions.extend(scan_dsh(now, names))  # DEEPSEEK HARNESS組(クジラ)
     sessions.sort(key=lambda s: s["age"])
     # 貝殻=新しい順にmax_shells個だけ底に沈める
     for age, sid, proj, path in sorted(shells)[:max_shells]:
@@ -554,6 +673,8 @@ def scan(max_shells=MAX_SHELLS):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if jobs_routes is not None and jobs_routes.handle_get(self):
+            return
         if self.path.startswith("/api/status"):
             max_shells = MAX_SHELLS
             if "shells=" in self.path:
@@ -570,8 +691,15 @@ class Handler(BaseHTTPRequestHandler):
                 "idle": sum(1 for s in sessions if s["state"] == "idle"),
                 "sessions": sessions,
                 "auto_compact": auto_compact_log[-5:],
+                **(jobs_routes.status_extra() if jobs_routes is not None else {}),
             }, ensure_ascii=False).encode()
             self._send(200, "application/json; charset=utf-8", body)
+        elif self.path.split("?")[0] == "/clawd_sprites.js":   # 新Clawd(28×22)。生成物=sprites/clawd3d/
+            try:
+                with open(os.path.join(HERE, "sprites", "clawd3d", "clawd_sprites.js"), "rb") as f:
+                    self._send(200, "text/javascript; charset=utf-8", f.read())
+            except OSError:
+                self._send(404, "text/plain", b"clawd_sprites.js not found")
         elif self.path in ("/", "/index.html"):
             try:
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
@@ -582,7 +710,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "text/plain", b"not found")
 
     def do_POST(self):
-        if self.path == "/api/close":
+        if jobs_routes is not None and jobs_routes.handle_post(self):
+            return
+        if self.path == "/api/whale_retire":
+            # クジラ(dsh)の「終了」=引退。プロセスが無いので殺すものは無く、
+            # 台帳に載せて冬眠コース(sleep→buried→島)へ。dsh側で動けば自動復帰
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                sid = json.loads(self.rfile.read(length)).get("id", "")
+            except (ValueError, TypeError):
+                self._send(400, "application/json", b'{"error":"bad request"}')
+                return
+            if not sid.startswith("session-"):
+                self._send(400, "application/json; charset=utf-8",
+                           json.dumps({"error": "dshセッションのidじゃない"}, ensure_ascii=False).encode())
+                return
+            retired = load_retired()
+            retired[sid] = time.time()
+            save_retired(retired)
+            self._send(200, "application/json", b'{"ok": true}')
+        elif self.path == "/api/close":
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 sid = json.loads(self.rfile.read(length)).get("id", "")

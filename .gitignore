@@ -4,3 +4,20 @@ names.json
 __pycache__/
 *.pyc
 nohup.out
+update_seen.json
+*.bak-update-1202
+jobs_seen.json
+shelf_state.json
+*.bak-shelf
+# 更新係(UPDATE STATION)/AUTO JOBS はローカル専用: 仕事の中身に個人の予定が入るので公開しない。
+# これらが無くても serve.py / index.html / gage_desktop.py は更新係なしで動く
+jobs_routes.py
+jobs_ui.js
+jobs_link.py
+update_link.py
+update_keeper.py
+jobs.html
+whale_retired.json
+report_panel.json
+# 作業中の控え
+*.bak-*

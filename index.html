@@ -90,6 +90,7 @@
   </div>
   <aside id="panel"><h2>SESSION</h2><div class="empty">Clawdをクリックすると詳細が出るよ</div></aside>
 </main>
+<script src="/clawd_sprites.js"></script>
 <script>
 // ── 公式Clawdスプライト(claudeバイナリ内 CLAWD_FRAMES / CLAWD_PAL をそのまま採用) ──
 const PAL = { O:'#d97757', D:'#2a1f1b', E:'#e98fa2', F:'#7d848a', P:'#e8b93c', W:'#d9a066', G:'#4a4a4a' };
@@ -137,18 +138,89 @@ const SPR = { writeA:bake(WRITE_A), writeB:bake(WRITE_B), idle:bake(IDLE_A), bli
               sleep:bake(SLEEP), buried:bake(BURIED), clam:bake(CLAM) };
 const SHELL_STATES = { sleep:1, buried:1, clam:1 };
 
+// ── 新Clawd(3D参照モデルを28×22に写したもの・sprites/clawd3d/clawd_sprites.js = window.CLAWD3D) ──
+// 歩く住人とサブエージェントだけがこれを使う。冬眠3態と更新係は上の16×14のまま
+const C3 = window.CLAWD3D;
+const CW = C3.size.w, CH = C3.size.h;     // 最下行=足の先
+function bakeC(rows) {
+  const c = document.createElement('canvas'); c.width = CW; c.height = CH;
+  const x = c.getContext('2d');
+  let x0 = CW, x1 = -1, y0 = CH;
+  rows.forEach((row,ry) => [...row].forEach((ch,rx) => {
+    const col = C3.palette[ch];
+    if (!col) return;
+    x.fillStyle = col; x.fillRect(rx,ry,1,1);
+    x0 = Math.min(x0,rx); x1 = Math.max(x1,rx); y0 = Math.min(y0,ry);
+  }));
+  c.box = x1 < 0 ? null : { x0, x1: x1+1, y0 };
+  return c;
+}
+const CSPR = {};                           // CSPR[view][key] = { frames:[{img,at,ms}], total }
+for (const v of ['front','side']) {
+  CSPR[v] = {};
+  for (const [k, frames] of Object.entries(C3.views[v].anims)) {
+    let acc = 0;
+    const fr = frames.map(f => { const o = { img: bakeC(f.rows), at: acc, ms: f.ms }; acc += f.ms; return o; });
+    CSPR[v][k] = { frames: fr, total: acc };
+  }
+}
+// 当たり判定・選択リング用の「体」の外接矩形(待機と歩きの全コマ)。左右反転ぶんも含めて取る
+const BODY = (() => {
+  const b = { x0: CW, x1: 0, y0: CH };
+  for (const v of ['front','side']) for (const k of ['idle','walk']) for (const f of CSPR[v][k].frames) {
+    const bx = f.img.box; if (!bx) continue;
+    b.x0 = Math.min(b.x0, bx.x0, CW - bx.x1); b.x1 = Math.max(b.x1, bx.x1, CW - bx.x0); b.y0 = Math.min(b.y0, bx.y0);
+  }
+  b.w = b.x1 - b.x0;
+  return b;
+})();
+const KFACE_SLEEPY = bakeC(C3.views.front.faces.sleepy);   // 更新係「全部OFF」
+const TURN_HOLD = CSPR.front.turnS.frames[4].at;   // 歩き出す前に向き直るあいだは足を止める
+function frameAt(A, el, loop) {
+  const m = loop ? ((el % A.total) + A.total) % A.total : Math.min(el, A.total - 1);
+  let i = 0;
+  while (i < A.frames.length - 1 && m >= A.frames[i].at + A.frames[i].ms) i++;
+  return A.frames[i];
+}
+function startOnce(c, key, t, block) {
+  c.once = { key, t0: t, end: t + CSPR.front[key].total, block };
+}
+const onceActive = (c, t) => c.once && t < c.once.end;
+const TOOL_ANIM = { Read:'read', Grep:'grep', Glob:'glob', Bash:'bash', Edit:'edit', MultiEdit:'edit', Write:'write',
+  NotebookEdit:'notebook', TodoWrite:'todo', Agent:'agent', Task:'agent', Skill:'skill', WebFetch:'web', WebSearch:'wsearch' };
+function toolAnim(s) {
+  const tl = s.last_tool;
+  if (!tl) return s.age > 60 ? 'mug' : 'think';         // ツールなし=考え中(長いと長考)
+  if (tl === 'Bash') return s.age > 45 ? 'timer' : 'bash';
+  if (tl.startsWith('mcp__')) return 'mcp';
+  return TOOL_ANIM[tl] || 'bash';
+}
+function drawC(img, x, footY, sc, mirror) {
+  ctx.save();
+  ctx.translate(Math.round(x), Math.round(footY - CH*sc));
+  if (mirror) { ctx.scale(-1,1); ctx.translate(-CW*sc, 0); }
+  ctx.drawImage(img, 0, 0, CW*sc, CH*sc);
+  ctx.restore();
+}
+// 冬眠に入る瞬間は sleep/pillow を流しきるまで歩行組として描く
+const isShell = (c, t) => SHELL_STATES[c.sess.state] && !(c.dozeUntil > t);
+const isNight = () => { const h = new Date().getHours(); return h >= 23 || h < 6; };
+
 // ── 飼育ケース ──
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-let W=0, H=0, SCALE=4, SUBSCALE=2;
+let W=0, H=0, SCALE=4, SUBSCALE=2, CSC=3, SUBCSC=2;
 function resize() {
   W = cv.width = cv.parentElement.clientWidth;
   H = cv.height = cv.parentElement.clientHeight;
   // 窓の大きさに合わせてClawdの倍率を変える(狭いほど小さく)
   SCALE = Math.max(2, Math.min(5, Math.floor(Math.min(W/180, H/110))));
   SUBSCALE = Math.max(1, Math.round(SCALE/2));
+  // 新Clawdは胴12マス(旧8マス)なので倍率を約2/3にして見た目の大きさを揃える
+  CSC = Math.max(2, Math.round(SCALE*2/3));
+  SUBCSC = Math.max(1, Math.round(CSC*0.6));
   // リサイズではみ出した住人を水槽内へ押し戻す
   for (const c of critters.values()) {
-    const maxX = Math.max(20, W - SW*SCALE - 20);
+    const maxX = Math.max(20, W - CW*CSC - 20);
     c.x = Math.min(Math.max(c.x, 20), maxX);
     c.tx = Math.min(Math.max(c.tx, 20), maxX);
   }
@@ -181,7 +253,7 @@ function reconcile(data) {
     seen.add(s.id);
     let c = critters.get(s.id);
     if (!c) {
-      c = { ...spawnPos(), tx:0, dir:1, phase:Math.random()*100, sess:s, bubbleUntil:0 };
+      c = { ...spawnPos(), tx:0, dir:1, phase:Math.random()*100, seed:Math.random()*5000, sess:s, bubbleUntil:0 };
       c.tx = c.x;
       critters.set(s.id, c);
       if (!firstLoad && !SHELL_STATES[s.state]) sfx.spawn();
@@ -191,15 +263,22 @@ function reconcile(data) {
       c.bubbleUntil = performance.now() + 10000;
       sfx.say();
     }
-    // 起きてる→貝殻に変わった瞬間
-    if (!SHELL_STATES[c.sess.state] && SHELL_STATES[s.state]) sfx.sink();
-    if (SHELL_STATES[c.sess.state] && !SHELL_STATES[s.state]) sfx.spawn(); // 復活!
-    // compact直後: 一度だけスッキリ祝い(キラキラ+吹き出し)
+    const now = performance.now();
+    // 起きてる→貝殻に変わった瞬間: 「ねむい→おやすみ」(夜は枕)を流してから貝殻の列へ
+    if (!SHELL_STATES[c.sess.state] && SHELL_STATES[s.state]) {
+      sfx.sink();
+      if (!firstLoad) { startOnce(c, isNight() ? 'pillow' : 'sleep', now, true); c.dozeUntil = c.once.end; }
+    }
+    if (SHELL_STATES[c.sess.state] && !SHELL_STATES[s.state]) { sfx.spawn(); c.dozeUntil = 0; } // 復活!
+    // ひと仕事おわった瞬間(working→idle)=やりきったジャンプ
+    if (c.sess.state === 'working' && s.state === 'idle' && !onceActive(c, now)) startOnce(c, 'done', now, true);
+    // compact直後: 一度だけスッキリ祝い(ぎゅっ→ぽん+吹き出し)
     if (s.compact_age != null && s.compact_age < 300 && !c.compacted) {
       c.compacted = true;
       c.bubble = `✨スッキリ!${s.compact_saved_k}k軽くなった`;
-      c.bubbleUntil = performance.now() + 8000;
-      c.sparkleUntil = performance.now() + 20000;
+      c.bubbleUntil = now + 8000;
+      c.pressUntil = 0;
+      if (!firstLoad) startOnce(c, 'compact', now, true);
       sfx.spawn();
     } else if (s.compact_age == null) c.compacted = false;
     c.sess = s;
@@ -224,7 +303,7 @@ function reconcile(data) {
 
 // ── トグル(localStorage永続) ──
 const toggles = {};
-for (const [key, id, def] of [['tool','tglTool',true], ['stuck','tglStuck',true], ['sound','tglSound',false]]) {
+for (const [key, id, def] of [['tool','tglTool',false], ['stuck','tglStuck',true], ['sound','tglSound',false]]) {
   const btn = document.getElementById(id);
   toggles[key] = (localStorage.getItem('tgl_'+key) ?? String(def)) === 'true';
   btn.classList.toggle('on', toggles[key]);
@@ -278,7 +357,9 @@ maxShellInput.addEventListener('change', () => {
 async function poll() {
   try {
     const r = await fetch('/api/status?shells=' + (parseInt(maxShellInput.value) || 0));
-    reconcile(await r.json());
+    const d = await r.json();
+    reconcile(d);
+    if (typeof setJobs === 'function') { setUpd(d.update); setJobs(d.jobs); }   // 更新係(jobs_ui.js・ローカル専用)
     document.getElementById('err').textContent = '';
   } catch (e) {
     document.getElementById('err').textContent = '⚠ 接続断';
@@ -294,7 +375,7 @@ function draw(t) {
 
   // 貝殻ゾーンの高さを先に計算して、その分だけ歩く床を持ち上げる。
   // 貝殻は横幅に収まるまで自動縮小して原則1列(スマホ縦持ちで2列に折り返して浮いて見えた対策)
-  const shellCount = [...critters.values()].filter(c => SHELL_STATES[c.sess.state]).length;
+  const shellCount = [...critters.values()].filter(c => isShell(c, t)).length;
   let sc = Math.max(2, SCALE-1);
   if (shellCount) {
     const fit = Math.floor(((W-32) / shellCount - 14) / SW);
@@ -333,9 +414,9 @@ function draw(t) {
 
   let i = 0, shellSlot = 0;
   // 縄張り割り当て(歩行組のみ・x順で等分)
-  const walkers = [...critters.values()].filter(c => !SHELL_STATES[c.sess.state]);
+  const walkers = [...critters.values()].filter(c => !isShell(c, t));
   if (walkers.length) {
-    const span = Math.max(1, W - SW*SCALE - 40);
+    const span = Math.max(1, W - CW*CSC - 40 - (typeof keeperWidth === 'function' ? keeperWidth() : 0));
     walkers.sort((a,b) => a.x - b.x).forEach((c,idx) => {
       c.slot = 20 + span * (idx + 0.5) / walkers.length;
       c.slotHalf = Math.max(30, span / walkers.length / 2 - 10);
@@ -348,7 +429,7 @@ function draw(t) {
     const s = c.sess;
 
     // ── 貝殻(冬眠)=底に整列して眠る ──
-    if (SHELL_STATES[s.state]) {
+    if (isShell(c, t)) {
       // 各段センター寄せ(最終段は端数ぶんだけ中央に)
       const row = Math.floor(shellSlot / perRow);
       const inRow = Math.min(perRow, shellCount - row*perRow);
@@ -373,18 +454,19 @@ function draw(t) {
 
     const working = s.state === 'working';
     c.phase += 0.016;
+    if (c.seed === undefined) c.seed = Math.random()*5000;
+    const PW = CW*CSC;                                    // 住人の箱(28マス)の幅
+    const blocking = c.once && c.once.block && t < c.once.end;   // やりきった/compact/おやすみ中はその場で
 
     const mate = c.mateId ? critters.get(c.mateId) : null;
-    if (working) {
+    let near = false;
+    if (working || blocking || SHELL_STATES[s.state]) {
       c.tx = c.x; // 執筆中は机から動かない
     } else if (mate) {
       // 会話中: 相手のそばへ寄って向かい合う(縄張りより優先)
-      const D = SW*SCALE + 6;
-      if (Math.abs(c.x - mate.x) > D + 8) {
-        c.tx = mate.x + (c.x < mate.x ? -D : D);
-        c.x += Math.sign(c.tx - c.x) * 0.35;
-        c.dir = Math.sign(c.tx - c.x) || c.dir;
-      } else { c.tx = c.x; c.dir = mate.x >= c.x ? 1 : -1; }
+      const D = BODY.w*CSC + 10;
+      if (Math.abs(c.x - mate.x) > D + 8) c.tx = mate.x + (c.x < mate.x ? -D : D);
+      else { c.tx = c.x; near = true; c.dir = mate.x >= c.x ? 1 : -1; }
     } else {
       // 縄張り制: 自分のスロット内でだけうろつく(押し合い方式はプルプル震えるのでやめた)
       if (c.slot !== undefined && Math.abs(c.x - c.slot) > c.slotHalf) {
@@ -393,105 +475,98 @@ function draw(t) {
         if (Math.random() < 0.004 && c.slot !== undefined)
           c.tx = c.slot + (Math.random()-0.5)*1.6*c.slotHalf;
       }
-      if (Math.abs(c.x - c.tx) >= 2) {
-        c.x += Math.sign(c.tx - c.x) * 0.35;
-        c.dir = Math.sign(c.tx - c.x) || c.dir;
-      }
     }
-    const bob = working ? 0 : Math.round(Math.sin(c.phase*3))// 歩きの上下
-    const y = floorY + bob;
+    const moving = Math.abs(c.x - c.tx) >= 2;
+    // 止まる→歩き出す で turnS、歩き→止まる で turnF を1回だけ挟む
+    if (!blocking) {
+      if (moving && !c.wasMoving) startOnce(c, 'turnS', t, false);
+      else if (!moving && c.wasMoving && !near) startOnce(c, 'turnF', t, false);
+    }
+    c.wasMoving = moving;
+    if (moving) {
+      c.dir = Math.sign(c.tx - c.x) || c.dir;
+      const hold = c.once && c.once.key === 'turnS' && t < c.once.t0 + TURN_HOLD;
+      if (!hold) c.x += Math.sign(c.tx - c.x) * 0.35;
+    }
 
-    // スプライト選択: working=鉛筆カリカリ+たまに顔を上げて一息 / idle=素+まばたき+キョロキョロ
-    let spr;
-    if (working) {
-      const wc = Math.floor(t/400 + c.phase*10) % 22;   // 約8.8秒周期・各自ずらし
-      if (wc === 20) spr = SPR.idle;                     // 顔を上げる
-      else if (wc === 21) spr = SPR.blink;               // まばたきして再開
-      else spr = (Math.floor(t/280) % 2) ? SPR.writeA : SPR.writeB;
+    // 状態 → アニメ(上ほど優先)。歩き/会話=水平3/4(side)、止まってるあいだ=正面(front)
+    const stuck = toggles.stuck && s.alive && s.proc_status === 'busy' && s.age > 300;
+    let key, view = 'front', mir = false, el, loop = true;
+    if (onceActive(c, t)) {
+      key = c.once.key; el = t - c.once.t0; loop = false;
+      mir = (key === 'turnF' || key === 'turnS') && c.dir < 0;
     } else {
-      const gc = Math.floor(t/900 + c.phase*10) % 26;    // キョロキョロはたまにだけ(約23秒周期)
-      if (gc === 10) spr = SPR.lookL;
-      else if (gc === 18) spr = SPR.lookR;
-      else spr = (Math.floor(t/120) % 30 === 0) ? SPR.blink : SPR.idle;
+      if (moving) { key = 'walk'; view = 'side'; mir = c.dir < 0; }
+      else if (near) { key = 'idle'; view = 'side'; mir = c.dir < 0; }
+      else if (c.pressUntil > t) key = 'press';                    // /compact を送ってから終わるまで
+      else if (stuck) key = 'stuck';
+      else if (working) key = toolAnim(s);
+      else if ((s.ctx_tokens || 0) > 150000) key = 'full';
+      else key = 'idle';
+      if (c.cur !== view + key) { c.cur = view + key; c.curT0 = t - (key === 'idle' ? c.seed : 0); }
+      el = t - c.curT0;
     }
+    const A = CSPR[view][key] || CSPR.front.idle;
+    const fr = frameAt(A, el, loop);
 
-    ctx.save();
-    ctx.translate(Math.round(c.x), y);
-    if (c.dir < 0) { ctx.scale(-1,1); ctx.translate(-SW*SCALE,0); }
-    ctx.drawImage(spr, 0, 0, SW*SCALE, SH*SCALE);
-    ctx.restore();
-    c.hit = { x:c.x-6, y:y-10, w:SW*SCALE+12, h:SH*SCALE+24 };
+    const footY = floorY + 12*SCALE;                      // 旧スプライトの足の位置に合わせる
+    drawC(fr.img, c.x, footY, CSC, mir);
+    const topY = footY - (CH - BODY.y0)*CSC;
+    const fb = fr.img.box;
+    const frameTop = fb ? Math.min(topY, footY - (CH - fb.y0)*CSC) : topY;
+    c.cx = c.x + PW/2;
+    c.hit = { x: c.x + BODY.x0*CSC - 6, y: topY - 10, w: BODY.w*CSC + 12, h: footY - topY + 24 };
+    const y = topY;
 
-    // ツール実況(⚙Bash等)。吹き出しが出てる間はそっち優先
+    // ツール実況(⚙Bash等・既定OFF=持ち物で分かる)。吹き出しが出てる間はそっち優先
     if (toggles.tool && working && s.last_tool && !(c.bubbleUntil > t)) {
       ctx.fillStyle = '#8888aa'; ctx.font = '11px monospace'; ctx.textAlign = 'center';
-      ctx.fillText((TOOL_ICON[s.last_tool]||'🔧') + ' ' + s.last_tool, c.x + SW*SCALE/2, y - 8);
-    }
-    // 困ってる検知: busyのまま5分以上書き込みが無い=詰まってるかも
-    const stuck = toggles.stuck && s.alive && s.proc_status === 'busy' && s.age > 300;
-    if (stuck) {
-      ctx.font = `${Math.max(12, 4*SCALE)}px monospace`; ctx.textAlign = 'left';
-      ctx.fillText('💦', c.x + SW*SCALE - 4, y + Math.sin(t/200)*2);
-    }
-    // compact直後のキラキラ(粒がふわふわ回る)
-    if (c.sparkleUntil > t) {
-      for (let k = 0; k < 5; k++) {
-        const a = t/400 + k*1.26;
-        const px = c.x + SW*SCALE/2 + Math.cos(a)*(18 + 7*Math.sin(t/600 + k*2));
-        const py = y + SH*SCALE/2 - 6 + Math.sin(a*1.3)*16;
-        ctx.fillStyle = ['#ffe066','#00f0ff','#ffffff'][k % 3];
-        const sz = (Math.floor(t/250 + k) % 2) ? 3 : 2;  // またたき
-        ctx.fillRect(px, py, sz, sz);
-      }
+      ctx.fillText((TOOL_ICON[s.last_tool]||'🔧') + ' ' + s.last_tool, c.cx, frameTop - 8);
     }
     // セッション間会話中: そばまで来てたらペアの間に💬(片方だけが描く)
-    if (mate && id < c.mateId && Math.abs(c.x - mate.x) < SW*SCALE + 40) {
-      const mid = (c.x + mate.x + SW*SCALE) / 2;
+    if (mate && id < c.mateId && Math.abs(c.x - mate.x) < BODY.w*CSC + 40) {
+      const mid = (c.cx + (mate.cx ?? mate.x + PW/2)) / 2;
       ctx.font = '12px monospace'; ctx.textAlign = 'center';
       ctx.fillText(Math.floor(t/800) % 2 ? '💬' : '💭', mid, y - 10 - Math.sin(t/400)*2);
     }
     // 会話吹き出し
-    if (c.bubbleUntil > t && c.bubble) drawBubble(c, y);
+    if (c.bubbleUntil > t && c.bubble) drawBubble(c, frameTop);
 
     // 選択リング
     if (selected === id) {
       ctx.strokeStyle = '#ff3eb5'; ctx.lineWidth = 2;
-      ctx.strokeRect(c.x-4, y-4, SW*SCALE+8, SH*SCALE+8);
+      ctx.strokeRect(c.x + BODY.x0*CSC - 4, topY - 4, BODY.w*CSC + 8, footY - topY + 8);
     }
     // ラベル
     ctx.fillStyle = stuck ? '#ff5555' : working ? '#d97757' : '#8888aa';
     ctx.font = '10px monospace'; ctx.textAlign = 'center';
     const label = (s.title||'').slice(0,14);
-    ctx.fillText(label, c.x + SW*SCALE/2, y + SH*SCALE + 12 + (i%2 ? 12 : 0)); // 2段互い違い
+    ctx.fillText(label, c.cx, footY + 2*SCALE + 12 + (i%2 ? 12 : 0)); // 2段互い違い
 
-    // サブエージェント=子Clawdがヒヨコの行列よろしく遅れてついて歩く
+    // サブエージェント=子Clawdがヒヨコの行列よろしく遅れてついて歩く(歩く=side.walk / 止まる=正面)
     if (!c.subs) c.subs = {};
+    const SPW = CW*SUBCSC, step = BODY.w*SUBCSC + 6;
     s.subagents.forEach((sub,k) => {
+      const dir = c.dir || 1;
+      const target = c.cx - dir*(BODY.w*CSC/2 + 6 + (k + 0.5)*step);   // 子の中心
       let ch = c.subs[sub.id];
-      if (!ch) ch = c.subs[sub.id] = { x: c.x - (k+1)*30*(c.dir||1), dir: c.dir, pop: t };
-      const target = c.x - (k+1)*26*(c.dir||1) - 6*(c.dir||1);
+      if (!ch) ch = c.subs[sub.id] = { x: target - dir*8, dir, pop: t, seed: Math.random()*5000 };
       const dx = target - ch.x;
       ch.x += dx * 0.05;                       // 遅れて追いかける
-      if (Math.abs(dx) > 1.5) ch.dir = Math.sign(dx);   // 進行方向を向く
       const walking = Math.abs(dx) > 1.5;
-      const sy = y + (SH*SCALE - SH*SUBSCALE);
-      const sspr = sub.state==='working' && !walking
-        ? ((Math.floor(t/280+k*7) % 2) ? SPR.writeA : SPR.writeB)
-        : SPR.idle;
+      if (walking) ch.dir = Math.sign(dx);     // 進行方向を向く
+      const SA = walking ? CSPR.side.walk : CSPR.front[sub.state === 'working' ? 'write' : 'idle'];
+      const sf = frameAt(SA, t + ch.seed, true);
       // 産まれた瞬間はぴょこんと跳ねる
       const born = Math.max(0, 1 - (t - ch.pop)/500);
-      const hop = walking ? Math.abs(Math.round(Math.sin(t/90 + k*2)*2)) : 0;
-      ctx.save();
-      ctx.translate(Math.round(ch.x), sy - hop - Math.round(born*10) + (walking?0:Math.round(Math.sin(c.phase*4+k))));
-      if (ch.dir < 0) { ctx.scale(-1,1); ctx.translate(-SW*SUBSCALE,0); }
-      ctx.drawImage(sspr, 0, 0, SW*SUBSCALE, SH*SUBSCALE);
-      ctx.restore();
+      drawC(sf.img, ch.x - SPW/2, footY - Math.round(born*10), SUBCSC, walking && ch.dir < 0);
     });
     // 消えた子は掃除
     for (const id of Object.keys(c.subs))
       if (!s.subagents.some(x => x.id === id)) delete c.subs[id];
     i++;
   }
+  if (typeof drawKeeper === 'function') drawKeeper(t, floorY);
   // 誰もいない
   if (critters.size === 0) {
     ctx.fillStyle = '#8888aa'; ctx.font = '14px monospace'; ctx.textAlign='center';
@@ -511,7 +586,8 @@ function drawBubble(c, y) {
   ctx.font = '11px monospace';
   const bw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 16;
   const bh = lines.length*14 + 10;
-  let bx = c.x + SW*SCALE/2 - bw/2;
+  const cx = c.cx ?? c.x + CW*CSC/2;
+  let bx = cx - bw/2;
   bx = Math.max(4, Math.min(W - bw - 4, bx));
   const by = y - bh - 14;
   ctx.fillStyle = '#fff';
@@ -520,8 +596,8 @@ function drawBubble(c, y) {
   ctx.clearRect(bx, by, 2, 2); ctx.clearRect(bx+bw-2, by, 2, 2);
   ctx.clearRect(bx, by+bh-2, 2, 2); ctx.clearRect(bx+bw-2, by+bh-2, 2, 2);
   // しっぽ
-  ctx.fillRect(c.x + SW*SCALE/2 - 3, by + bh, 6, 4);
-  ctx.fillRect(c.x + SW*SCALE/2 - 1, by + bh + 4, 4, 4);
+  ctx.fillRect(cx - 3, by + bh, 6, 4);
+  ctx.fillRect(cx - 1, by + bh + 4, 4, 4);
   ctx.fillStyle = '#0d0d1a';
   ctx.textAlign = 'left';
   lines.forEach((l,i) => ctx.fillText(l, bx+8, by + 18 + i*14 - 4));
@@ -563,6 +639,10 @@ cv.addEventListener('click', ev => {
   const r = cv.getBoundingClientRect();
   const mx = ev.clientX - r.left, my = ev.clientY - r.top;
   selected = null;
+  if (typeof updHit !== 'undefined' && updHit && mx >= updHit.x && mx <= updHit.x+updHit.w && my >= updHit.y && my <= updHit.y+updHit.h) {
+    renderUpdatePanel(); return;
+  }
+  if (typeof updShowing !== 'undefined') updShowing = false;
   for (const [id,c] of critters) {
     const h = c.hit;
     if (h && mx >= h.x && mx <= h.x+h.w && my >= h.y && my <= h.y+h.h) selected = id;
@@ -709,7 +789,7 @@ async function doCompact() {
     if (d.ok) {
       area.innerHTML = '<div style="color:#39ff14">✓ 届けた!圧縮が終わると✨スッキリ演出が出るよ</div>';
       const c = critters.get(selected);
-      if (c) { c.bubble = 'ぎゅ〜っ…🗜'; c.bubbleUntil = performance.now() + 5000; }
+      if (c) { c.bubble = 'ぎゅ〜っ…🗜'; c.bubbleUntil = performance.now() + 5000; c.pressUntil = performance.now() + 10*60*1000; }
     } else area.innerHTML = `<span style="color:#ff3eb5">⚠ ${d.error||'失敗'}</span>`;
   } catch (e) {
     area.innerHTML = '<div style="color:#ff3eb5">⚠ 通信失敗</div>';
@@ -744,5 +824,6 @@ async function doClose() {
   }
 }
 </script>
+<script src="/jobs_ui.js"></script>
 </body>
 </html>
