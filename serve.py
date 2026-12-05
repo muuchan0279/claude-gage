@@ -8,6 +8,7 @@
 プロセスは見ない(mtimeが一次情報)。全走査はトップレベル1階層のみ=symlink爆発と無縁。
 """
 import json
+import re
 import os
 import subprocess
 import threading
@@ -21,7 +22,7 @@ except ImportError:
     jobs_routes = None
 from urllib.parse import urlparse, parse_qs
 
-VERSION = "1.31.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
+VERSION = "1.32.0"  # 更新のたびに上げる(機能追加=minor / 修正=patch)
 
 ROOT = os.path.expanduser("~/.claude/projects")
 SESS_REG = os.path.expanduser("~/.claude/sessions")
@@ -49,6 +50,18 @@ def tail_lines(path):
             return f.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return []
+
+
+GIT_COMMIT = re.compile(r"\bgit\b[^|;&\n]*\bcommit\b")
+
+
+def _is_refusal(content):
+    """ツール結果の is_error のうち「ユーザーが断った/許可されなかった」もの(=故障ではない)。"""
+    if isinstance(content, list):
+        content = " ".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
+    t = str(content or "")
+    return ("doesn't want to proceed" in t or "was rejected" in t or "has been denied" in t
+            or "Permission to use" in t)
 
 
 def session_info(path):
@@ -90,6 +103,34 @@ def session_info(path):
             continue
         if talk_to:
             break
+    # 直近のツール呼び出し: 結果がエラーか / Bash が git commit か(新しい順に最初の1組だけ見る)
+    tool_err, decided, commit_ts = False, False, 0.0
+    for line in reversed(lines):
+        if '"tool_result"' not in line and '"tool_use"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        blocks = d.get("message", {}).get("content")
+        if not isinstance(blocks, list):
+            continue
+        tb = [b for b in blocks if isinstance(b, dict) and b.get("type") in ("tool_use", "tool_result")]
+        if not tb:
+            continue
+        b = tb[-1]
+        if b["type"] == "tool_result":
+            if not decided:
+                decided = True
+                tool_err = bool(b.get("is_error")) and not _is_refusal(b.get("content"))
+            continue      # 結果の元になった呼び出しを探しに行く(commit判定用)
+        decided = True    # 呼び出しが先に見つかった=まだ結果待ち→エラー扱いしない
+        if b.get("name") == "Bash" and GIT_COMMIT.search(str(b.get("input", {}).get("command", ""))):
+            try:
+                commit_ts = datetime.fromisoformat(d.get("timestamp", "").replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                pass
+        break
     for line in reversed(lines):
         if title and last_text and cwd and ctx_tokens:
             break
@@ -142,7 +183,7 @@ def session_info(path):
     info = {"title": title, "last_text": last_text, "last_text_full": last_text_full,
             "last_tool": last_tool, "cwd": cwd,
             "ctx_tokens": ctx_tokens, "compact_ts": compact_ts, "compact_saved": compact_saved,
-            "talk_to": talk_to, "talk_ts": talk_ts}
+            "talk_to": talk_to, "talk_ts": talk_ts, "tool_err": tool_err, "commit_ts": commit_ts}
     _cache[path] = (mtime, info)
     return info
 
@@ -201,7 +242,8 @@ def auto_compact_patrol():
             now = time.time()
             procs = proc_map()
             for sid, proc in procs.items():
-                if proc.get("status") == "busy":
+                # busy=作業中 / waiting=許可・入力ダイアログ待ち(注入すると答えに化ける)
+                if proc.get("status") in ("busy", "waiting", "shell"):
                     continue
                 if now - _auto_compact_last.get(sid, 0) < AUTO_COMPACT_RETRY_S:
                     continue
@@ -435,7 +477,8 @@ def proc_map():
             except (OSError, ValueError, IndexError):
                 tty_nr = -1
             out[sid] = {"pid": pid, "name": meta.get("name", ""), "tmux": meta.get("tmux", ""),
-                        "status": meta.get("status", ""), "ios": tty_nr == 0}
+                        "status": meta.get("status", ""), "waiting_for": meta.get("waitingFor", ""),
+                        "ios": tty_nr == 0}
     return out
 
 
@@ -619,6 +662,11 @@ def scan(max_shells=MAX_SHELLS):
                 "pid": proc["pid"] if proc else None,
                 "proc_name": proc["name"] if proc else "",
                 "proc_status": proc["status"] if proc else "",
+                "waiting_for": proc.get("waiting_for", "") if proc else "",   # 許可/入力ダイアログ待ちの理由
+                "tool_error": bool(info.get("tool_err")),                      # 直前のツールが失敗した
+                # 直近10分以内に git commit した(その時刻=演出の重複防止キー)
+                "commit_ts": (info["commit_ts"] if info.get("commit_ts") and now - info["commit_ts"] < 600
+                              else None),
                 # tmux組はsend-keys、kitty直組はkitten @ send-textで注入できる=生きてれば口はある
                 "can_say": bool(proc),
                 "ctx_tokens": info.get("ctx_tokens", 0),

@@ -253,7 +253,8 @@ function reconcile(data) {
     seen.add(s.id);
     let c = critters.get(s.id);
     if (!c) {
-      c = { ...spawnPos(), tx:0, dir:1, phase:Math.random()*100, seed:Math.random()*5000, sess:s, bubbleUntil:0 };
+      c = { ...spawnPos(), tx:0, dir:1, phase:Math.random()*100, seed:Math.random()*5000, sess:s, bubbleUntil:0,
+            commitTs: s.commit_ts };   // 初見のcommitは祝わない
       c.tx = c.x;
       critters.set(s.id, c);
       if (!firstLoad && !SHELL_STATES[s.state]) sfx.spawn();
@@ -270,6 +271,14 @@ function reconcile(data) {
       if (!firstLoad) { startOnce(c, isNight() ? 'pillow' : 'sleep', now, true); c.dozeUntil = c.once.end; }
     }
     if (SHELL_STATES[c.sess.state] && !SHELL_STATES[s.state]) { sfx.spawn(); c.dozeUntil = 0; } // 復活!
+    // git commit した瞬間=ハンコをぽん(commit_ts が変わったら1回)
+    if (s.commit_ts && s.commit_ts !== c.commitTs && !onceActive(c, now)) startOnce(c, 'commit', now, true);
+    c.commitTs = s.commit_ts;
+    // 許可/入力ダイアログ待ちになった瞬間=ひとこと
+    if (s.proc_status === 'waiting' && c.sess.proc_status !== 'waiting') {
+      c.bubble = s.waiting_for === 'permission prompt' ? '許可まってるよ' : '返事まってるよ';
+      c.bubbleUntil = now + 6000;
+    }
     // ひと仕事おわった瞬間(working→idle)=やりきったジャンプ
     if (c.sess.state === 'working' && s.state === 'idle' && !onceActive(c, now)) startOnce(c, 'done', now, true);
     // compact直後: 一度だけスッキリ祝い(ぎゅっ→ぽん+吹き出し)
@@ -460,7 +469,8 @@ function draw(t) {
 
     const mate = c.mateId ? critters.get(c.mateId) : null;
     let near = false;
-    if (working || blocking || SHELL_STATES[s.state]) {
+    const asking = s.alive && s.proc_status === 'waiting';      // 許可/入力ダイアログ待ち
+    if (working || blocking || asking || SHELL_STATES[s.state]) {
       c.tx = c.x; // 執筆中は机から動かない
     } else if (mate) {
       // 会話中: 相手のそばへ寄って向かい合う(縄張りより優先)
@@ -498,8 +508,10 @@ function draw(t) {
     } else {
       if (moving) { key = 'walk'; view = 'side'; mir = c.dir < 0; }
       else if (near) { key = 'idle'; view = 'side'; mir = c.dir < 0; }
+      else if (asking) key = 'ask';                                // 許可待ち=「？」の札
       else if (c.pressUntil > t) key = 'press';                    // /compact を送ってから終わるまで
       else if (stuck) key = 'stuck';
+      else if (working && s.tool_error) key = 'wrench';            // 直前のツールが失敗
       else if (working) key = toolAnim(s);
       else if ((s.ctx_tokens || 0) > 150000) key = 'full';
       else key = 'idle';
@@ -538,7 +550,7 @@ function draw(t) {
       ctx.strokeRect(c.x + BODY.x0*CSC - 4, topY - 4, BODY.w*CSC + 8, footY - topY + 8);
     }
     // ラベル
-    ctx.fillStyle = stuck ? '#ff5555' : working ? '#d97757' : '#8888aa';
+    ctx.fillStyle = stuck ? '#ff5555' : asking ? '#ffb300' : working ? '#d97757' : '#8888aa';
     ctx.font = '10px monospace'; ctx.textAlign = 'center';
     const label = (s.title||'').slice(0,14);
     ctx.fillText(label, c.cx, footY + 2*SCALE + 12 + (i%2 ? 12 : 0)); // 2段互い違い
@@ -668,7 +680,7 @@ function renderPanel(s) {
     ${s.last_tool ? `<div class="field"><b>LAST TOOL</b><div>${esc(s.last_tool)}</div></div>` : ''}
     ${s.last_text ? `<div class="field"><b>最後の発言${(s.last_text_full||'').length > s.last_text.length ? ' <span style="color:#8888aa">(スクロールで全文)</span>' : ''}</b>
       <div class="bubble" style="max-height:30vh;overflow-y:auto;-webkit-overflow-scrolling:touch;white-space:pre-wrap">${esc(s.last_text_full || s.last_text)}</div></div>` : ''}
-    <div class="field"><b>PROCESS</b><div>${s.alive ? `<span style="color:#39ff14">● LIVE</span> pid ${s.pid}${s.proc_name?' · '+esc(s.proc_name):''}` : '<span style="color:#8888aa">○ プロセス無し(記録だけ新しい)</span>'}</div></div>
+    <div class="field"><b>PROCESS</b><div>${s.alive ? `<span style="color:#39ff14">● LIVE</span> pid ${s.pid}${s.proc_name?' · '+esc(s.proc_name):''}${s.proc_status==='waiting'?` · <span style="color:#ffb300">⏸ ${s.waiting_for==='permission prompt'?'許可待ち':'返事待ち'}</span>`:''}` : '<span style="color:#8888aa">○ プロセス無し(記録だけ新しい)</span>'}</div></div>
     ${s.ctx_tokens ? `<div class="field"><b>CONTEXT (直近ターン)</b><div style="color:${s.ctx_tokens>150000?'#ff5555':s.ctx_tokens>80000?'#e8b93c':'#39ff14'}">${(s.ctx_tokens/1000).toFixed(1)}k tokens${s.alive?'':' — 復活はこれ+圧縮ぶんが目安'}</div>
       ${s.alive && s.can_say ? `<div id="compactArea"><button class="btn" style="border-color:#e8b93c;color:#e8b93c" onclick="askCompact()">🗜 compactする</button></div>` : ''}</div>` : ''}
     <div class="field"><b>SUBAGENTS (${s.subagents.length})</b>

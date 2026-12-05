@@ -293,7 +293,8 @@ class Gage(QWidget):
             if not c:
                 c = {"x": 40 + random.random() * max(40, self.width() - 160),
                      "tx": 0, "dir": 1, "phase": random.random() * 100, "seed": random.random() * 5000,
-                     "sess": s, "bubble": "", "bubble_until": 0, "subs": {}}
+                     "sess": s, "bubble": "", "bubble_until": 0, "subs": {},
+                     "commit_ts": s.get("commit_ts")}   # 初見のcommitは祝わない
                 c["tx"] = c["x"]
                 self.critters[s["id"]] = c
             else:
@@ -303,6 +304,15 @@ class Gage(QWidget):
                 prev = c["sess"]["state"]
                 c["dozing"] = False
                 if s.get("species") != "whale":
+                    # git commit した瞬間=ハンコをぽん(commit_ts が変わったら1回)
+                    if (s.get("commit_ts") and s["commit_ts"] != c.get("commit_ts")
+                            and not self._once_active(c)):
+                        self._once(c, "commit", True)
+                    # 許可/入力ダイアログ待ちになった瞬間=ひとこと
+                    if s.get("proc_status") == "waiting" and c["sess"].get("proc_status") != "waiting":
+                        c["bubble"] = ("許可まってるよ" if s.get("waiting_for") == "permission prompt"
+                                       else "返事まってるよ")
+                        c["bubble_until"] = self.t + 6
                     # ひと仕事おわった瞬間(working→idle)=やりきったジャンプ
                     if prev == "working" and s["state"] == "idle" and not self._once_active(c):
                         self._once(c, "done", True)
@@ -324,6 +334,7 @@ class Gage(QWidget):
                     self._once(c, "compact", True)
             elif s.get("compact_age") is None:
                 c["compacted"] = False
+            c["commit_ts"] = s.get("commit_ts")
             c["sess"] = s
         for sid in list(self.critters):
             if sid in seen:
@@ -399,7 +410,9 @@ class Gage(QWidget):
             o = c.get("once")
             blocking = bool(not whale and o and o["block"] and ms < o["end"])
             c["near"] = False
-            if s["state"] == "working" or blocking or s["state"] in SHELL_STATES or c.get("dozing"):
+            asking = bool(s.get("alive") and s.get("proc_status") == "waiting")   # 許可/入力ダイアログ待ち
+            if (s["state"] == "working" or blocking or asking or s["state"] in SHELL_STATES
+                    or c.get("dozing")):
                 c["tx"] = c["x"]  # 執筆中は机から動かない(が、子の更新は下で続ける)
             elif mate:
                 # 会話中: 相手のそばへ寄って向かい合う(縄張りより優先)
@@ -487,6 +500,7 @@ class Gage(QWidget):
             s = c["sess"]
             working = s["state"] == "working"
             stuck = bool(s.get("alive") and s.get("proc_status") == "busy" and s.get("age", 0) > 300)
+            asking = bool(s.get("alive") and s.get("proc_status") == "waiting")
             if s.get("species") == "whale":
                 y = floor
                 # dsh組=クジラ。常駐は正面、横移動中だけ横向き(原画は左向き→右歩きはミラー)
@@ -519,10 +533,14 @@ class Gage(QWidget):
                         key, view, mir = "walk", "side", c["dir"] < 0
                     elif c.get("near"):
                         key, view, mir = "idle", "side", c["dir"] < 0
+                    elif asking:
+                        key = "ask"                          # 許可待ち=「？」の札
                     elif c.get("press_until", 0) > self.t:
                         key = "press"                        # /compact を送ってから終わるまで
                     elif stuck:
                         key = "stuck"
+                    elif working and s.get("tool_error"):
+                        key = "wrench"                       # 直前のツールが失敗
                     elif working:
                         key = tool_anim(s)
                     elif (s.get("ctx_tokens") or 0) > 150000:
@@ -553,7 +571,8 @@ class Gage(QWidget):
                              SA.at(self.t * 1000 + ch["seed"], True, walking and ch["dir"] < 0))
             # ラベル
             p.setFont(self.font_label)
-            p.setPen(QColor("#ff5555" if stuck else "#d97757" if working else "#9a9ab8"))
+            p.setPen(QColor("#ff5555" if stuck else "#ffb300" if asking else
+                            "#d97757" if working else "#9a9ab8"))
             # ラベル: 幅に収まるよう「…」省略(枠クリップで頭が欠けるのを防ぐ)+2段互い違い
             fm = p.fontMetrics()
             box_w = SW * SCALE + 100
