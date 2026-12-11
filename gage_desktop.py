@@ -536,6 +536,7 @@ class Gage(QWidget):
         floor = self.height() - SH * SCALE - 34 - shell_zone
         shell_row_w = len(shells) * (SW * shell_sc + 10) - 10 if shells else 0
         shell_x0 = max(8, (self.width() - shell_row_w) // 2)  # センター寄せ
+        shell_bubbles = []
         for k, c in enumerate(sorted(shells, key=lambda c: c["sess"]["age"])):
             sx = shell_x0 + k * (SW * shell_sc + 10)
             sy = self.height() - SH * shell_sc - 2
@@ -549,7 +550,9 @@ class Gage(QWidget):
                 p.setPen(QColor("#9a9ab8"))
                 p.drawText(sx + SW * shell_sc - 4, sy - 2, "z" * (int(self.t) % 3 + 1))
             if c["bubble_until"] > self.t and c["bubble"]:
-                self._draw_bubble(p, c, sy)
+                # 貝殻は列に並んだ位置(sx)が本当の居場所。c["x"] は眠る前に歩いてた所なので使わない。
+                # 上の段の住人に隠れないよう、描くのは住人のあと(shell_bubbles)
+                shell_bubbles.append((c, sy, sx + SW * shell_sc / 2, SW * shell_sc / 2))
         # 働いてる子(オレンジラベル)を後に描く=手前に来る。灰色は奥
         ordered = sorted((c for c in self.critters.values() if c not in shells),
                          key=lambda c: c["sess"]["state"] == "working")
@@ -659,6 +662,8 @@ class Gage(QWidget):
             # 吹き出し
             if c["bubble_until"] > self.t and c["bubble"]:
                 self._draw_bubble(p, c, c["top"])
+        for c, sy, cx, half in shell_bubbles:
+            self._draw_bubble(p, c, sy, cx=cx, half=half)
         # 右端の更新係(イーゼルつき)
         self.keeper.paint(p, floor)
         # 編集モード: 帯の輪郭+右下グリップ+サイズを可視化(CROSS HOTBAR方式)
@@ -675,7 +680,7 @@ class Gage(QWidget):
             p.drawText(8, 16, f"📐 {w}x{h}  右下ドラッグ=サイズ / 中ドラッグ=移動 / 右クリックで終了")
         p.end()
 
-    def _draw_bubble(self, p, c, y):
+    def _draw_bubble(self, p, c, y, cx=None, half=None):
         """でぃーぷしぃくちゃんと同じ吹き出し(本体は clawd3d.draw_bubble・更新係と共通)。"""
         _, _, chars, max_lines, _ = self._bubble_spec()
         # 頭の上に入る行数まで減らす(入りきらなければ最低3行で横に出す)
@@ -686,8 +691,10 @@ class Gage(QWidget):
         # 字数ではなく実際の幅で折り返す(全角 chars 字ぶんの幅・禁則つき)
         lines = wrap_text(plain_text(c["bubble"]), fm, fm.horizontalAdvance("あ" * chars), n)
         bx0, bx1, _ = self.c3.body
-        half = (bx1 - bx0) * CSC / 2 if c["sess"].get("species") != "whale" else SW * SCALE / 2
-        draw_bubble(p, lines, self._cx(c), y, half, self.width(), self.height(), self.font_bubble)
+        if half is None:
+            half = (bx1 - bx0) * CSC / 2 if c["sess"].get("species") != "whale" else SW * SCALE / 2
+        draw_bubble(p, lines, self._cx(c) if cx is None else cx, y, half,
+                    self.width(), self.height(), self.font_bubble)
 
     # ── 操作 ──
     def mousePressEvent(self, e):
